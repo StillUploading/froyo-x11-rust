@@ -6,12 +6,17 @@ version = 4
 name = "froyo"
 version = "0.1.0"
 dependencies = [
+ "froyo-boot",
  "froyo-kvm",
+ "froyo-vmm",
 ]
 
 [[package]]
 name = "froyo-boot"
 version = "0.1.0"
+dependencies = [
+ "froyo-iso",
+]
 
 [[package]]
 name = "froyo-iso"
@@ -32,7 +37,11 @@ dependencies = [
 name = "froyo-vmm"
 version = "0.1.0"
 dependencies = [
+ "froyo-boot",
+ "froyo-iso",
  "froyo-kvm",
+ "libc",
+ "thiserror",
 ]
 
 [[package]]

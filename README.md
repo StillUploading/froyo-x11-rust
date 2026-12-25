@@ -7,8 +7,11 @@ No QEMU. No CPU emulation (TCG). No Wine. No compatibility shims. Just a small,
 modular Virtual Machine Monitor (VMM) that talks to `/dev/kvm` directly and renders
 the guest framebuffer into an X11 window.
 
-> **Status:** early development. See the [roadmap](#roadmap) and
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical design.
+> **Status:** early development — the **kernel boots to userspace** under native
+> KVM (serial console on `ttyS0`, `sr0` CD-ROM attached via an emulated PIIX IDE
+> controller). Display, mouse and the X11 window are the next milestones.
+> See the [roadmap](#roadmap) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+> for the full technical design.
 
 ---
 
@@ -105,18 +108,38 @@ cargo build --offline        # or: cargo build (works once deps are cached)
 ## Build & run
 
 ```sh
-# Build everything
-cargo build --release
+# Build everything (offline; deps come from the local Cargo cache)
+cargo build --release --offline
 
 # Self-test: opens /dev/kvm, creates a VM + vCPU, enables in-kernel irqchip/PIT
-cargo run --release --bin froyo -- --selftest
+./target/release/froyo --selftest
+
+# Boot the ISO (expects android-x86-2.2-generic.iso in the working directory)
+./target/release/froyo
+./target/release/froyo --boot /path/to/android-x86-2.2-generic.iso
 ```
 
-Once the boot/display milestones land, the same binary will boot the ISO:
+The guest console is mirrored to the host's **stdout** (the kernel cmdline
+selects `console=ttyS0,115200`). A working boot currently ends with the kernel
+reaching userspace and the emulated CD-ROM (`sr0`) attached:
 
-```sh
-cargo run --release --bin froyo -- --iso android-x86-2.2-generic.iso
 ```
+ata_piix 0000:00:01.1: version 2.13
+ata1: PATA max MWDMA2 cmd 0x1f0 ctl 0x3f6 bmdma 0xc000 irq 14
+ata1.00: ATAPI: FROYO CD-ROM, 1.0
+sr0: scsi3-mmc drive: 0x/0x caddy
+```
+
+### Environment variables (debugging)
+
+| Variable | Effect |
+|---|---|
+| `FROYO_INITRD=<path>` | Replace the ISO's initrd with a custom one (e.g. a debug init) |
+| `FROYO_CMDLINE=<str>` | Override the kernel command line |
+| `FROYO_WATCHDOG_SECS=<n>` | After *n* seconds, dump the guest VGA text buffer to stderr (useful while there is no display yet) |
+| `FROYO_PCI_TRACE=1` | Trace PCI config accesses (port, register, value, guest RIP) |
+| `FROYO_IDE_TRACE=1` | Trace IDE register accesses |
+| `FROYO_SERIAL_TRACE=1` | Trace UART register writes |
 
 ## Project layout
 
@@ -135,12 +158,18 @@ docs/
 ## Roadmap
 
 - [x] **M0 — Environment recon & design** (kernel config, boot protocol, display strategy)
-- [x] **M1 — Workspace + KVM bindings** (this commit): open `/dev/kvm`, create VM/vCPU, irqchip/PIT
-- [ ] **M2 — ISO reader + direct kernel boot** (parse ISO, load kernel/initrd, boot protocol 2.10)
-- [ ] **M3 — Storage** (PIIX IDE + ATAPI CD-ROM so `/dev/sr0` appears)
-- [ ] **M4 — Framebuffer + X11** (mini VESA BIOS, shared-memory LFB, vesafb, X11 window)
-- [ ] **M5 — Input** (i8042 PS/2 mouse → evdev → EventHub)
-- [ ] **M6 — End-to-end integration** (Android UI in a window, mouse interaction)
+- [x] **M1 — Workspace + KVM bindings**: open `/dev/kvm`, create VM/vCPU, irqchip/PIT
+- [x] **M2 — ISO reader + direct kernel boot**: ISO 9660 reader, Linux boot protocol
+      2.10, mini real-mode BIOS, boot into the kernel's userspace, serial console,
+      CMOS/rtc, i8042 (keyboard), custom debug initrd support
+- [x] **M3 — Storage**: PIIX IDE + ATAPI CD-ROM; PCI enumeration and the
+      guest's `ata_piix`/`sr0` stack working unmodified
+- [ ] **M4 — Framebuffer + X11** (mini VESA BIOS `int 10h`, shared-memory LFB,
+      vesafb `/dev/fb0`, X11 window)
+- [ ] **M5 — Input** (i8042 AUX/mouse → evdev → EventHub; AUX port support is
+      the current gap)
+- [ ] **M6 — End-to-end integration** (Android `/init` → `switch_root`, UI in a
+      window, mouse interaction)
 
 Each milestone is a separate commit.
 

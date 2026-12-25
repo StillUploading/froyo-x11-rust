@@ -40,6 +40,32 @@ impl Kvm {
         Ok(v)
     }
 
+    /// Query the CPUID feature set supported by KVM on this host
+    /// (`KVM_GET_SUPPORTED_CPUID`).
+    ///
+    /// Returns a ready-to-send buffer: a `kvm_cpuid2` header followed by its
+    /// `kvm_cpuid_entry2` array. The kernel's default vCPU CPUID is a bare
+    /// 486-era model; copying the supported set into the vCPU is what makes
+    /// modern instructions (and a 586+ CPUID) visible to the guest.
+    pub fn supported_cpuid(&self) -> Result<Vec<u8>> {
+        const ENTRY_SIZE: usize = std::mem::size_of::<sys::KvmCpuidEntry2>();
+        let max = 256usize;
+        let mut buf = vec![0u8; 8 + max * ENTRY_SIZE];
+        buf[0..4].copy_from_slice(&(max as u32).to_le_bytes());
+        sys::ioctl(
+            self.fd,
+            sys::KVM_GET_SUPPORTED_CPUID,
+            "KVM_GET_SUPPORTED_CPUID",
+            buf.as_mut_ptr() as usize,
+        )?;
+        let nent = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        if nent > max {
+            return Err(Error::InvalidState("KVM_GET_SUPPORTED_CPUID nent too large"));
+        }
+        buf.truncate(8 + nent * ENTRY_SIZE);
+        Ok(buf)
+    }
+
     /// Create a new VM (`KVM_CREATE_VM`).
     pub fn create_vm(&self) -> Result<Vm> {
         let fd = sys::ioctl(self.fd, sys::KVM_CREATE_VM, "KVM_CREATE_VM", 0)?;

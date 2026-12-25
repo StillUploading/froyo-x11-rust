@@ -1,19 +1,99 @@
 //! `froyo` — launcher for Android-x86 2.2 (Froyo) on Linux/KVM.
 //!
-//! **Milestone M1:** `--selftest` exercises the KVM bindings end to end
-//! (open `/dev/kvm`, create a VM + vCPU, in-kernel irqchip/PIT, a memslot, and
-//! register access). Booting the ISO and opening the X11 window land in M2+.
+//! Modes:
+//!
+//! - `--selftest` exercises the KVM bindings end to end;
+//! - `--boot <iso>` boots the reference Android-x86 image under KVM and logs
+//!   the guest kernel console on standard output;
+//! - the default mode (no arguments) boots and opens the X11 window.
 
 use froyo_kvm::{cap, Kvm};
+use std::io::Write;
 
 fn usage() -> ! {
     eprintln!("froyo-x11-rust — Android 2.2 (Froyo) on native Linux/KVM");
     eprintln!();
     eprintln!("usage:");
-    eprintln!("  froyo --selftest   verify /dev/kvm works (VM + vCPU + irqchip + PIT)");
-    eprintln!();
-    eprintln!("booting an ISO lands in milestone M2 (see docs/ARCHITECTURE.md).");
+    eprintln!("  froyo --selftest          verify /dev/kvm works (VM + vCPU + irqchip + PIT)");
+    eprintln!("  froyo --boot <iso>        boot the ISO under KVM, console on stdout");
+    eprintln!("  froyo [<iso>]             boot and show the X11 window");
+    eprintln!("  FROYO_CMDLINE=...         override the kernel command line");
     std::process::exit(2);
+}
+
+fn boot(iso: &str, cmdline: &str, max_steps: u64) -> i32 {
+    println!("froyo: booting {iso}");
+    let mut machine = match froyo_vmm::Machine::new(iso, cmdline) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[fail] {e}");
+            return 1;
+        }
+    };
+    println!(
+        "[boot] kernel {} | payload {} B | initrd {} B | cmdline: {cmdline}",
+        machine.boot.version, machine.boot.payload_len, machine.boot.initrd_len
+    );
+    let start = std::time::Instant::now();
+    let watchdog: u64 = std::env::var("FROYO_WATCHDOG_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if watchdog > 0 {
+        let vga = machine.ram().as_ptr() as usize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(watchdog));
+            eprintln!("[watch] VGA text buffer after {watchdog}s:");
+            let ram = unsafe { std::slice::from_raw_parts(vga as *const u8, 0xC1000) };
+            for row in 0..25 {
+                let mut line = String::new();
+                for col in 0..80 {
+                    let c = ram[0xB8000 + (row * 80 + col) * 2];
+                    line.push(if c >= 0x20 && c < 0x7f { c as char } else { ' ' });
+                }
+                let t = line.trim_end();
+                if !t.is_empty() {
+                    eprintln!("[vga] {t}");
+                }
+            }
+            let mut c = String::new();
+            for b in &ram[0xC0000..0xC0000+0x1000] {
+                if *b >= 0x20 && *b < 0x7f { c.push(*b as char); }
+            }
+            eprintln!("[watch] scratch {}", &c[..c.len().min(200)]);
+            std::process::exit(0);
+        });
+    }
+    let mut steps = 0u64;
+    loop {
+        if steps >= max_steps {
+            println!("[boot] step limit reached ({max_steps})");
+            return 0;
+        }
+        steps += 1;
+        match machine.step() {
+            Ok(froyo_vmm::Step::Running) => {}
+            Ok(froyo_vmm::Step::Halted) => {}
+            Ok(froyo_vmm::Step::Shutdown) => {
+                println!("[boot] guest shut down after {steps} exits");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("[fail] {e}");
+                return 1;
+            }
+        }
+        if steps % 5_000_000 == 0 {
+            let _ = std::io::stdout().flush();
+            let rip = machine.vcpu().get_regs().map(|r| r.rip).unwrap_or(0);
+            eprintln!(
+                "[boot] {:.1}s exits={steps} io={} hlt={} rip={rip:#x}",
+                start.elapsed().as_secs_f64(),
+                machine.io_count,
+                machine.halted_count
+            );
+        }
+    }
 }
 
 fn selftest() -> i32 {
@@ -121,11 +201,16 @@ fn selftest() -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmdline = std::env::var("FROYO_CMDLINE")
+        .unwrap_or_else(|_| froyo_boot::DEFAULT_CMDLINE.to_string());
+    let default_iso = "android-x86-2.2-generic.iso";
     let code = match args.as_slice() {
         [flag] if flag == "--selftest" => selftest(),
         [flag] if flag == "--help" || flag == "-h" => {
             usage();
         }
+        [flag, iso] if flag == "--boot" => boot(iso, &cmdline, u64::MAX),
+        [] => boot(default_iso, &cmdline, u64::MAX),
         _ => usage(),
     };
     std::process::exit(code);

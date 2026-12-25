@@ -2,6 +2,9 @@
 /target
 **/*.rs.bk
 
+# Reassembled BIOS object (vendor.bin is committed, the intermediate is not)
+crates/froyo-boot/bios/vendor.o
+
 # Android / guest binaries — provided out-of-band, NEVER commit these.
 # (reference media: see README.md for provenance + SHA-1)
 *.iso

@@ -174,6 +174,48 @@ impl Vcpu {
         })
     }
 
+    /// Mutable slice over the I/O data buffer of the most recent `KVM_EXIT_IO`.
+    ///
+    /// For `IN` exits the device layer writes the value the guest should read
+    /// here; for `OUT` exits it reads what the guest wrote.
+    pub fn io_data_mut(&mut self, exit: &VcpuExit) -> Option<&mut [u8]> {
+        let (data_offset, count, size) = match exit {
+            VcpuExit::In {
+                data_offset,
+                count,
+                size,
+                ..
+            }
+            | VcpuExit::Out {
+                data_offset,
+                count,
+                size,
+                ..
+            } => (*data_offset, *count, *size),
+            _ => return None,
+        };
+        let len = count as usize * size as usize;
+        if self.run_size < data_offset as usize + len {
+            return None;
+        }
+        // Safety: the region lies inside the mmap'd run area (checked above).
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(self.run.cast::<u8>().add(data_offset as usize), len)
+        })
+    }
+
+    /// Install a CPUID feature set previously returned by
+    /// [`Kvm::supported_cpuid`](crate::Kvm::supported_cpuid)
+    /// (`KVM_SET_CPUID2`).
+    pub fn set_cpuid(&self, cpuid: &[u8]) -> Result<()> {
+        if cpuid.len() < 8 {
+            return Err(Error::InvalidState("cpuid buffer too short"));
+        }
+        // Safety: the buffer header + entries are read-only for the ioctl.
+        sys::ioctl(self.fd, sys::KVM_SET_CPUID2, "KVM_SET_CPUID2", cpuid.as_ptr() as usize)?;
+        Ok(())
+    }
+
     /// Read general-purpose registers + RIP/RFLAGS.
     pub fn get_regs(&self) -> Result<sys::KvmRegs> {
         let mut regs = std::mem::MaybeUninit::zeroed();

@@ -12,4 +12,6 @@ name = "froyo"
 path = "src/main.rs"
 
 [dependencies]
+froyo-boot = { path = "../froyo-boot" }
 froyo-kvm = { workspace = true }
+froyo-vmm = { path = "../froyo-vmm" }

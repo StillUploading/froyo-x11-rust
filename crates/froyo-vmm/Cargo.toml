@@ -8,4 +8,8 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+froyo-boot = { path = "../froyo-boot" }
+froyo-iso = { path = "../froyo-iso" }
 froyo-kvm = { workspace = true }
+libc = { workspace = true }
+thiserror = { workspace = true }
