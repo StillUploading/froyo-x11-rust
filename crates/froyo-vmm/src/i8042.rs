@@ -196,13 +196,23 @@ impl I8042 {
                 self.mouse_irq_allowed = true;
                 self.last_cmd = 0;
             }
-            0xA7 | 0xA8 | 0xA9 | 0xE0 | 0xF0 | 0xF1 | 0xFE | 0xFF => {
+            0xA7 | 0xE0 | 0xF0 | 0xF1 | 0xFE | 0xFF => {
                 // Mostly no-ops we can ignore.
                 if cmd == 0xFF {
                     self.kbd_arg = false;
                     self.mouse_write_pending = false;
                     self.expect_config = false;
                 }
+            }
+            0xA8 => {
+                // Disable auxiliary (mouse) port: ACK and mark disabled.
+                self.config |= 0x20; // AUX clock disabled
+                self.enqueue(0xFA, false);
+            }
+            0xA9 => {
+                // Enable auxiliary (mouse) port: ACK and mark enabled.
+                self.config &= !0x20; // AUX clock enabled
+                self.enqueue(0xFA, false);
             }
             _ => {}
         }
