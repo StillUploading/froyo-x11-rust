@@ -122,6 +122,9 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
 
     let mut steps = 0u64;
     let start = std::time::Instant::now();
+    /// A-t-on déjà détecté de l'activité sur le framebuffer (pixels non-nuls) ?
+    /// Une fois détecté, plus besoin de rescanner à chaque rapport.
+    let mut fb_active = false;
     loop {
         match machine.step() {
             Ok(froyo_vmm::Step::Running | froyo_vmm::Step::Halted) => {}
@@ -156,6 +159,27 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
                 machine.io_count,
                 machine.halted_count
             );
+            // Détection d'activité framebuffer : si des pixels non-nuls
+            // apparaissent, c'est que vesafb (et donc Android) dessine.
+            if !fb_active {
+                let fb = machine.fb();
+                let mut non_zero: u64 = 0;
+                for chunk in fb.chunks(4) {
+                    if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) != 0 {
+                        non_zero += 1;
+                        if non_zero >= 16 {
+                            break;
+                        }
+                    }
+                }
+                if non_zero > 0 {
+                    fb_active = true;
+                    eprintln!(
+                        "[fb] activity detected after {steps} exits ({:.1}s) — guest drawing to LFB",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+            }
         }
     }
 }
@@ -274,6 +298,7 @@ fn main() {
             usage();
         }
         [flag, iso] if flag == "--boot" => boot(iso, &cmdline, u64::MAX),
+        [iso] => run_window(iso, &cmdline),
         [] => run_window(default_iso, &cmdline),
         _ => usage(),
     };
