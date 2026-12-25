@@ -19,6 +19,9 @@
 //! - **8042** PS/2 controller with keyboard stub and PS/2 mouse
 //! - **CMOS/RTC** (`0x70`/`0x71`)
 //! - in-kernel **PIC + PIT** (KVM irqchip), driven through `KVM_IRQ_LINE`
+//! - **IDE hard disk** (secondary channel `0x170`, IRQ15) serving an ext2
+//!   image (e.g. `system.img` extracted from `system.sfs`) for M6, enabled
+//!   with `FROYO_HDD=<path>`.
 //!
 //! Everything else (port 0x80, ...) is answered trivially. The framebuffer is
 //! ordinary guest memory from KVM's point of view: the guest's vesafb writes
@@ -27,6 +30,7 @@
 pub mod cmos;
 pub mod i8042;
 pub mod ide;
+pub mod hdd;
 pub mod pci;
 pub mod serial;
 
@@ -163,6 +167,7 @@ pub struct Machine {
     iso: IsoImage,
     pub(crate) serial: serial::Serial16550,
     pub(crate) ide: ide::Ide,
+    pub(crate) hdd: Option<hdd::Hdd>,
     pub(crate) i8042: i8042::I8042,
     pub(crate) pci: pci::PciConfig,
     pub(crate) cmos: cmos::Cmos,
@@ -225,6 +230,13 @@ impl Machine {
             eprintln!("[debug] BIOS @0xE00EE: {:02x?}", &r[0xE00EE..0xE00EE + 24]);
         }
         let serial = serial::Serial16550::new(Box::new(serial::StdoutSink::default()));
+        // Optional IDE hard disk on the secondary channel (M6).
+        let hdd = std::env::var("FROYO_HDD")
+            .ok()
+            .and_then(|path| hdd::Hdd::new(&path).ok());
+        if hdd.is_some() {
+            eprintln!("[hdd] secondary-channel IDE hard disk enabled");
+        }
         Ok(Machine {
             kvm,
             vm,
@@ -233,6 +245,7 @@ impl Machine {
             iso,
             serial,
             ide: ide::Ide::new(),
+            hdd,
             i8042: i8042::I8042::new(),
             pci: pci::PciConfig::new(),
             cmos: cmos::Cmos::new(),
@@ -291,6 +304,9 @@ impl Machine {
             self.ide.irq_pending = false;
             self.pulse_irq(ide::IDE_IRQ);
         }
+        if let Some(irq) = self.hdd.as_mut().and_then(|h| h.take_irq()) {
+            self.pulse_irq(irq);
+        }
         self.sync_serial_irq();
         if let Some(irq) = self.i8042.take_irq() {
             self.pulse_irq(irq);
@@ -338,6 +354,19 @@ impl Machine {
             0x3F8..=0x3FF => self.serial.read(port - 0x3F8) as u32,
             // PIIX IDE primary channel + control
             0x1F0..=0x1F7 | 0x3F6 => self.ide.read(port, size),
+            // IDE secondary channel (hard disk)
+            0x170..=0x177 | 0x376 => {
+                if let Some(ref mut hdd) = self.hdd {
+                    if port == 0x376 {
+                        // Control / alternate status port: return status.
+                        hdd.status as u32
+                    } else {
+                        hdd.read_cmd((port - 0x170) as u16) as u32
+                    }
+                } else {
+                    0xFF
+                }
+            }
             // Bus-master IDE status (BAR4 + 2)
             0xC002 => self.ide.read(port, size),
             // 8042
@@ -386,6 +415,12 @@ impl Machine {
             0x3F8..=0x3FF => self.serial.write(port - 0x3F8, value as u8),
             0x1F0..=0x1F7 | 0x3F6 => self.ide.write(&self.iso, port, size, value),
             0xC000..=0xC007 => self.ide.write(&self.iso, port, size, value),
+            // IDE secondary channel (hard disk)
+            0x170..=0x177 | 0x376 => {
+                if let Some(ref mut hdd) = self.hdd {
+                    hdd.write_cmd((port - 0x170) as u16, value as u8);
+                }
+            }
             0x60 | 0x64 => self.i8042.write(port, value as u8),
             0x70 => self.cmos.write_index(value as u8),
             0x71 => self.cmos.write_data(value as u8),
