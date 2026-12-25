@@ -1,0 +1,11 @@
+[package]
+name = "froyo-x11"
+description = "X11 window + input handling for the Froyo framebuffer (libX11 FFI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# libX11 FFI (hand-written) lands in milestone M4; no crate deps yet.

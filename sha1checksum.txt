@@ -1,0 +1,24 @@
+android-x86-2.2-generic.iso -> present -> sha-1 verified
+original sha-1 : 22ecdb3582397e3ea9f251aff2a6e0cc97a78e98
+* tested sha-1 : 22ECDB3582397E3EA9F251AFF2A6E0CC97A78E98
+
+android-x86-2.2-eeepc.iso -> present -> sha-1 verified
+original sha-1 : e59849e0bd009932358458c6afd2476cd84e52c1
+* tested sha-1 : E59849E0BD009932358458C6AFD2476CD84E52C1
+
+android-x86-2.2-asus_laptop.iso -> present -> sha-1 verified
+original sha-1 : 9f39500a3ed55baf8f31974d39533e546f2c15a0
+* tested sha-1 : 9F39500A3ED55BAF8F31974D39533E546F2C15A0
+
+android-x86-2.2-viewpad10.iso -> present -> sha-1 verified
+original sha-1 : 8315f7efa253adb2f819808f37d3b9dfe8837ef1
+* tested sha-1 : 8315F7EFA253ADB2F819808F37D3B9DFE8837EF1
+
+android-x86-2.2-sparta.iso -> present -> sha-1 verified
+original sha-1 : 165e9051a8102ae989d01556b265aebcd73c61f2
+* tested sha-1 : 165E9051A8102AE989D01556B265AEBCD73C61F2
+
+Original SHA-1 found on : http://old.android-x86.org/releases/release_2_2
+Tested SHA-1 found with 7-Zip
+
+Based on Android 2.2.1 Froyo

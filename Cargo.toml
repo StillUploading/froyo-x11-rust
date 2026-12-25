@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/froyo",
+    "crates/froyo-boot",
+    "crates/froyo-iso",
+    "crates/froyo-kvm",
+    "crates/froyo-vmm",
+    "crates/froyo-x11",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/StillUploading/froyo-x11-rust"
+authors = ["StillUploading"]
+
+[workspace.dependencies]
+libc = "0.2"
+thiserror = "2"
+
+# Internal crates are wired in as later milestones consume them (see roadmap).
+froyo-kvm = { path = "crates/froyo-kvm" }
+
+[profile.release]
+lto = true
+panic = "abort"

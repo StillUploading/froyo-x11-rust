@@ -1,0 +1,11 @@
+[package]
+name = "froyo-vmm"
+description = "The virtual machine: guest memory map, device emulation, KVM_RUN loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+froyo-kvm = { workspace = true }

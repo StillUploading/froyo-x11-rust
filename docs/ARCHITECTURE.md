@@ -1,0 +1,283 @@
+# Architecture & technical findings
+
+This document records the design decisions and the reverse-engineering findings
+that drive the implementation. It is the single source of truth for *why* the VMM
+looks the way it does.
+
+---
+
+## 1. The guest image
+
+Reference media: `android-x86-2.2-generic.iso`
+(Internet Archive item `sjarb_android_2.2`, SHA-1 `22ecdb3582397e3ea9f251aff2a6e0cc97a78e98`).
+
+ISO 9660 layout (Rock Ridge present):
+
+```
+/kernel          2,330,464 B   bzImage, 2.6.35.7-android-x86+, 32-bit
+/initrd.img      1,305,420 B   gzip'd cpio (busybox init, media detection)
+/ramdisk.img       158,591 B   gzip'd cpio (Android /init, init.rc, sbin, …)
+/system.sfs      81,461,248 B  squashfs -> system.img (ext2, the /system tree)
+/install.img        613,210 B   installer payload (unused for live boot)
+/isolinux/                …    El Torito boot catalog + isolinux.bin + config
+```
+
+The ISO is **not** an `isohybrid` image (no `0x55AA` MBR signature at LBA 0), so a
+plain "load sector 0 and jump" boot is impossible. We boot the kernel directly.
+
+### 1.1 Kernel identity
+
+`file` on `/kernel`:
+
+```
+Linux kernel x86 boot executable, bzImage, version 2.6.35.7-android-x86+
+(cwhuang@f42jv.asus.com) #3 SMP PREEMPT Thu Jan 13 18:03:15 CST 2011,
+RO-rootFS, root_dev 0X802, Normal VGA, setup size 512*23, syssize 0x235f6,
+protocol 2.10, ... gzip compressed, max cmdline size 2047, init_size 0x599000
+```
+
+Key consequences:
+
+- **32-bit (i386)** guest. KVM on an x86_64 host runs 32-bit guests natively
+  (the vCPU stays in protected/compatibility mode; no long mode).
+- **Boot protocol 2.10** → the kernel supports being entered directly by a
+  boot loader using the `struct boot_params` zero page. This is exactly what
+  `froyo-boot` implements.
+- `setup size 512*23` → the setup area is 23 sectors; the gzip-compressed
+  protected-mode kernel follows.
+
+### 1.2 Boot command line (from `isolinux.cfg`)
+
+```
+initrd=/initrd.img root=/dev/ram0 androidboot_hardware=generic_x86
+acpi_sleep=s3_bios,s3_mode video=-16 quiet SRC= DATA= DPI=240
+```
+
+`DPI=240` selects the HDPI UI density; `root=/dev/ram0` is the initramfs root.
+`video=-16` is an Android-x86-specific video hint (see §4).
+
+### 1.3 Embedded kernel config (IKCONFIG)
+
+The kernel embeds its `.config` (`CONFIG_IKCONFIG=y`). We located the gzip stream
+inside the decompressed `vmlinux` and recovered 3606 lines of config. Relevant
+selections:
+
+| Config | Value | Why it matters |
+|---|---|---|
+| `CONFIG_FB_VESA` | **y** | vesafb is built-in → our shared-memory LFB will be picked up as `/dev/fb0` |
+| `CONFIG_FB_VIRTUAL` / `vfb.ko` | m | fallback virtual framebuffer module |
+| `CONFIG_ATA_PIIX` | **y** | Intel PIIX IDE controller is built-in → we emulate PIIX |
+| `CONFIG_BLK_DEV_SR` | **y** | SCSI/ATAPI CD-ROM (`/dev/sr0`) built-in |
+| `CONFIG_BLK_DEV_SD` | y | SCSI disk |
+| `CONFIG_SCSI` | y | SCSI mid-layer |
+| `CONFIG_INPUT_EVDEV` | **y** | `/dev/input/event*` for Android EventHub |
+| `CONFIG_INPUT_MOUSE` | y | mouse input |
+| `CONFIG_SERIO_I8042` | **y** | PS/2 8042 controller (mouse/keyboard) built-in |
+| `CONFIG_VT` / `CONFIG_VT_CONSOLE` | y | virtual terminal / console |
+| `CONFIG_SERIAL_8250` (+`_CONSOLE`) | **y** | 16550 UART → our debug console |
+| `CONFIG_BLK_DEV_INITRD` | y | initrd support |
+| `CONFIG_SQUASHFS` | y | mounts `system.sfs` |
+| `CONFIG_TMPFS` | y | `/data`, `/cache` tmpfs |
+| `CONFIG_KALLSYMS` | y | symbols present (useful for debugging) |
+| `CONFIG_MODVERSIONS` | y | modules carry CRCs (we don't build modules) |
+
+### 1.4 Init flow (from `/initrd.img`)
+
+The initramfs `init` script:
+
+1. mounts `/proc`, `/sys`, runs `mdev -s`, re-execs under a controlling tty;
+2. loops scanning `/dev/sr*` and `/dev/sd[a-z]*`, trying to mount each and look
+   for `ramdisk.img` + (`system.sfs` | `system.img` | `system/`);
+3. on success: unpacks `ramdisk.img` into `/android`, loop-mounts `system.sfs`
+   and its inner `system.img`, sets up `/android/system`;
+4. sources `/scripts/*`, calls `detect_hardware`/`load_modules` (modprobes the
+   framebuffer/net/wifi/sound modules from `/system/lib/modules`), then
+   `exec switch_root /android /init`.
+
+**Implication:** the guest must present a mountable block device containing the
+ISO tree. An emulated **ATAPI CD-ROM behind a PIIX IDE controller** satisfies this
+with the guest completely unmodified. This is milestone **M3**.
+
+---
+
+## 2. Why hand-written KVM bindings
+
+The build constraint is **zero external downloads**. The convenient Rust crates
+(`kvm-ioctls`, `vm-memory`, `vhost`) are *not* in the local Cargo cache, so
+`froyo-kvm` implements the subset of the KVM ABI we need directly:
+
+- ioctl numbers recomputed from the `_IO/_IOR/_IOW/_IOWR` macros (magic `KVMIO = 0xAE`);
+- `struct kvm_run`, `kvm_userspace_memory_region`, `kvm_regs`, `kvm_sregs`,
+  `kvm_segment`, `kvm_dtable`, `kvm_fpu`, `kvm_cpuid2`, `kvm_msr*`,
+  `kvm_clock_data`, `kvm_pit_state2`, `kvm_enable_cap`, `kvm_irq_level`,
+  `kvm_lapic_state` — transcribed 1:1 from `/usr/include/linux/kvm.h` and
+  `/usr/include/x86_64-linux-gnu/asm/kvm.h`.
+
+The KVM ABI is stable, so these definitions are forward-compatible. Only the
+fields we actually touch are declared; `struct kvm_run` is read through a tagged
+discipline (we only read the union member matching `exit_reason`).
+
+`libc` (for `open`/`ioctl`/`mmap`/`close`) and `thiserror` (for errors) *are* in
+the local cache and are used.
+
+### 2.1 Exit reasons (authoritative values)
+
+Taken from the local header (note: these differ from folklore values — `IO` is
+**2**, not 3):
+
+```
+UNKNOWN=0 EXCEPTION=1 IO=2 HYPERCALL=3 DEBUG=4 HLT=5 MMIO=6 IRQ_WINDOW_OPEN=7
+SHUTDOWN=8 FAIL_ENTRY=9 INTR=10 SET_TPR=11 TPR_ACCESS=12 ... NMI=16
+INTERNAL_ERROR=17 ... SYSTEM_EVENT=24 IOAPIC_EOI=26 HYPERV=27
+```
+
+I/O direction inside `kvm_run.io`: `IN=0`, `OUT=1`.
+
+---
+
+## 3. Memory map (guest, 32-bit)
+
+Planned layout (to be finalized in `froyo-boot` / `froyo-vmm`):
+
+| Guest phys | Size | Contents |
+|---|---|---|
+| `0x0000_0000` | 640 KiB | low memory: IVT, BDA, EBDA, big-real-mode area, **mini VESA BIOS (int10 stub)** |
+| `0x0009_FC00`? | — | big-real-mode trampoline (per kernel `video.c`) |
+| `0x000A_0000` | 384 KiB | video/BIOS ROM area |
+| `0x0010_0000` | — | protected-mode kernel (decompressor + payload per protocol 2.10) |
+| (loaded) | — | initrd, placed per boot protocol |
+| `0x0C00_0000`? | — | **shared-memory framebuffer (LFB)** — host-owned, mapped as a guest RAM slot |
+| top of RAM | — | guest RAM end |
+
+Exact low-memory addresses for the zero page / big-real-mode area will be pinned
+down by disassembling the kernel's decompressor + `arch/x86/kernel/video.c`
+behavior in milestone **M2/M4** (documented here once confirmed).
+
+The framebuffer is a **KVM memory slot backed by host `mmap`'d shared memory**.
+The guest's vesafb writes pixels there; the host reads the same pages and blits
+them to X11. Because it is ordinary guest RAM from KVM's point of view, no MMIO
+emulation or VGA device is required.
+
+---
+
+## 4. Display strategy (the crux)
+
+Android 2.2 x86 renders through `gralloc.default.so`, which opens `/dev/fb%u`.
+The guest kernel has **vesafb built-in** (`CONFIG_FB_VESA=y`). vesafb needs:
+
+1. a video mode that was "set" before/at boot, and
+2. a linear framebuffer (LFB) base address it can map.
+
+On real hardware a BIOS does this via `int 10h` VESA calls. Under bare KVM there
+is no BIOS, so **`froyo-boot` provides a minimal VESA BIOS stub**: a small
+real-mode `int 10h` handler placed in low memory that implements just enough of
+the VBE interface (notably `AX=4F02` *set VESA video mode* and the mode-info
+queries) to point vesafb at our shared-memory LFB at a fixed guest physical
+address, with a fixed resolution/bpp (e.g. 800×480 or 1024×768 @ 16/32 bpp).
+
+This is the "adaptation spécifique côté affichage" required to boot Froyo under
+KVM+X11, and it is deliberately the *most native* option:
+
+- ❌ no full VGA/BIOS emulation (SeaBIOS/bochs) — that is software emulation we
+  are explicitly avoiding;
+- ❌ no VMware SVGA / cirrus / virtio-gpu device model — the 2.6.35 guest has no
+  virtio-gpu driver, and modelling a real 2D card is unnecessary work;
+- ✅ a few hundred bytes of `int 10h` stub + a shared-memory framebuffer that the
+  guest's own built-in vesafb driver binds to unmodified.
+
+The `video=-16` kernel parameter and `CONFIG_FB_BOOT_VESA_SUPPORT=y` suggest the
+Android-x86 kernel may already have hooks to simplify mode setup; milestone M4
+will confirm whether vesafb can be driven purely via the stub or needs the
+`video=` option massaged.
+
+**Host side (`froyo-x11`):** open an X11 window, `mmap` the same shared buffer,
+and on each vsync-ish tick copy/convert the guest LFB into the window
+(`XPutImage`, or `XShmPutImage` when the MIT-SHM extension is available). Mouse
+events from X11 are routed to the 8042 device (§5).
+
+---
+
+## 5. Input strategy
+
+The guest has `SERIO_I8042=y`, `INPUT_MOUSE=y`, `INPUT_EVDEV=y`. Android 2.2's
+`EventHub` reads `/dev/input/event*`. So:
+
+- emulate the **Intel 8042** (ports `0x60`/`0x64`): accept PS/2 mouse packet
+  bytes, raise IRQ12/IRQ1 through the in-kernel PIC;
+- translate X11 motion/button events (from `froyo-x11`) into PS/2 mouse packets
+  (with sign extension / overflow handling);
+- the guest's `papport`/`serio` → `input` → `evdev` path produces the events
+  Android expects. **No guest modification.**
+
+A PS/2 keyboard is optional (not required by the spec) but cheap to add later
+for debugging (e.g. dropping to a console).
+
+---
+
+## 6. Storage strategy
+
+Emulate an **Intel PIIX (82371SB/PIIX4) IDE controller** (primary/secondary PCI
+IDE, ports `0x1F0–0x3F7`, `0x376` control) exposing one **ATAPI CD-ROM** drive.
+The CD-ROM serves the ISO's filesystem via simple PIO packet commands
+(`TEST UNIT READY`, `READ CAPACITY`, `READ(10)`, `INQUIRY`, `GET CONFIGURATION`,
+`MODE SENSE`, `READ TOC`, `PLAY`-no-op, etc. — just enough for the Linux
+`sr_mod`/ATAPI driver). The ISO bytes are read by `froyo-iso` and served
+sector-by-sector.
+
+Because `ATA_PIIX`, `BLK_DEV_SR`, `SCSI`, `BLK_DEV_SD` are all built into the
+guest kernel, `/dev/sr0` appears with **no module loading** and the init script's
+device scan succeeds. This keeps the guest image byte-for-byte unmodified.
+
+---
+
+## 7. Debug console
+
+`SERIAL_8250=y` + `SERIAL_8250_CONSOLE=y`: we expose a 16500 UART at the legacy
+ISA address (`0x3F8`) via `KVM_EXIT_IO`, wired to the host (initially a log file
+/ stdout, later optionally an X11 terminal). Kernel `console=ttyS0` can be added
+to the command line to get early boot logs out of the guest — invaluable for
+bringing up the boot protocol and vesafb.
+
+---
+
+## 8. Crate responsibilities
+
+| Crate | Role | Dependencies |
+|---|---|---|
+| `froyo-kvm` | safe-ish wrapper over the raw KVM ABI: `Kvm`, `Vm`, `Vcpu`, `VcpuExit` | `libc`, `thiserror` |
+| `froyo-iso` | ISO 9660 + Rock Ridge reader; extract `/kernel`, `/initrd.img`, `/ramdisk.img`, `/system.sfs`; El Torito catalog | (std only, for now) |
+| `froyo-boot` | Linux x86 boot protocol 2.10: build the zero page / `boot_params`, load setup+kernel+initrd, lay out low memory, embed the mini VESA BIOS stub | `froyo-kvm` |
+| `froyo-vmm` | the machine: guest RAM map, device emulation (PIIX IDE+ATAPI, i8042, shared FB, 8250), the `KVM_RUN` dispatch loop | `froyo-kvm`, `froyo-iso`, `froyo-boot` |
+| `froyo-x11` | X11 window, shared-memory blit, mouse/input capture (libX11 FFI) | `libc` (+ `froyo-kvm` types) |
+| `froyo` | binary: CLI, wiring, `--selftest`, later `--iso …` | all of the above |
+
+---
+
+## 9. Risks & open questions
+
+- **Boot protocol details.** The exact zero-page location, initrd handoff fields,
+  and decompressor entry for protocol 2.10 must be confirmed by disassembling the
+  kernel's setup/decompressor (milestone M2). Fallback: drive the ISO's own
+  `isolinux.bin` via El Torito + a slightly larger BIOS stub.
+- **vesafb mode negotiation.** Whether the stub alone is enough, or the
+  `video=`/`video=-16` parameters need shaping (M4).
+- **Resolution/bpp.** Android's UI density (`DPI=240`) and gralloc expectations
+  may constrain the framebuffer geometry; we'll pick a mode vesafb and gralloc
+  agree on (likely 800×480 or 1024×768).
+- **ATAPI command subset.** `sr_mod`/ATAPI may issue a few commands we must
+  implement correctly (READ TOC especially) for the mount to succeed (M3).
+- **32-bit guest on 64-bit KVM.** Supported, but vCPU state (regs/sregs) uses the
+  32-bit-compatible subset; verified in M1 selftest.
+
+---
+
+## 10. Milestones → commits
+
+| Milestone | Commit theme | Deliverable |
+|---|---|---|
+| M1 | structure/KVM | workspace + `froyo-kvm` bindings + selftest binary |
+| M2 | boot | `froyo-iso` reader + `froyo-boot` protocol 2.10 + kernel reaches userspace |
+| M3 | boot/disque | PIIX IDE + ATAPI CD-ROM, `/dev/sr0`, live system mounts |
+| M4 | framebuffer/X11 | mini VESA BIOS + shared FB + vesafb + X11 window shows Android |
+| M5 | entrée souris | i8042 PS/2 mouse + X11 input → touch/click works |
+| M6 | intégration | polished end-to-end launcher, docs, cleanup |

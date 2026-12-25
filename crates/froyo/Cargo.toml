@@ -1,0 +1,15 @@
+[package]
+name = "froyo"
+description = "Launcher for Android-x86 2.2 (Froyo) on Linux/KVM, displayed in an X11 window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "froyo"
+path = "src/main.rs"
+
+[dependencies]
+froyo-kvm = { workspace = true }

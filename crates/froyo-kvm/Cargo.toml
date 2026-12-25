@@ -1,0 +1,12 @@
+[package]
+name = "froyo-kvm"
+description = "Hand-written Rust bindings to the Linux KVM ABI (/dev/kvm), transcribed from local UAPI headers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }
