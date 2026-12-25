@@ -1,17 +1,330 @@
 //! # froyo-x11
 //!
-//! The desktop surface: an **X11 window** that shows the guest framebuffer and
-//! feeds mouse input back into the emulated PS/2 controller.
+//! An **X11 window** that polls the guest framebuffer and feeds mouse motion
+//! back into the emulated PS/2 controller.
 //!
-//! ## Planned responsibilities (milestones M4 / M5)
+//! libX11 is bound by **hand-written FFI** (the library is present on the
+//! system; no crate download needed).
 //!
-//! - open a connection to the X server (`DISPLAY`) and create a window sized
-//!   to the guest framebuffer mode;
-//! - blit the shared-memory linear framebuffer into the window each frame
-//!   (`XPutImage`, or `XShmPutImage` when MIT-SHM is available);
-//! - capture mouse motion / button / wheel events and emit them as PS/2 mouse
-//!   packets for `froyo-vmm`'s 8042 device;
-//! - talk to `libX11` through hand-written FFI (the library is present on the
-//!   system; no crate download needed).
+//! ## Pixel format
 //!
-//! No public API yet — it lands with milestone M4.
+//! The guest framebuffer is BGRA8888 in little-endian memory (VBE mode
+//! `0x1FF`: red@16, green@8, blue@0). On a little-endian host the in-memory
+//! u32 of a pixel is `0xAARRGGBB`, which a standard X11 truecolor visual
+//! interprets as R=bits16-23, G=bits8-15, B=bits0-7 — exactly the guest
+//! convention. So we can copy the guest pixels straight into the XImage
+//! without any channel swap.
+
+use std::os::raw::c_char;
+
+use libc::{c_int, c_long, c_uint, c_ulong};
+
+const ZPIXMAP: c_int = 2;
+
+const BUTTON_PRESS_MASK: c_long = 1 << 2;
+const BUTTON_RELEASE_MASK: c_long = 1 << 3;
+const POINTER_MOTION_MASK: c_long = 1 << 6;
+const ENTER_WINDOW_MASK: c_long = 1 << 4;
+const LEAVE_WINDOW_MASK: c_long = 1 << 5;
+const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+
+const BUTTON1_MASK: c_uint = 1 << 8; // left
+const BUTTON2_MASK: c_uint = 1 << 9; // middle
+const BUTTON3_MASK: c_uint = 1 << 10; // right
+
+#[link(name = "X11")]
+extern "C" {
+    fn XOpenDisplay(display_name: *const c_char) -> *mut libc::c_void;
+    fn XCloseDisplay(display: *mut libc::c_void) -> c_int;
+    fn XDefaultScreen(display: *mut libc::c_void) -> c_int;
+    fn XRootWindow(display: *mut libc::c_void, screen_number: c_int) -> c_ulong;
+    fn XBlackPixel(display: *mut libc::c_void, screen_number: c_int) -> c_ulong;
+    fn XCreateSimpleWindow(
+        display: *mut libc::c_void,
+        parent: c_ulong,
+        x: c_int,
+        y: c_int,
+        width: c_uint,
+        height: c_uint,
+        border_width: c_uint,
+        border: c_ulong,
+        background: c_ulong,
+    ) -> c_ulong;
+    fn XMapWindow(display: *mut libc::c_void, w: c_ulong);
+    fn XFlush(display: *mut libc::c_void);
+    fn XCreateGC(
+        display: *mut libc::c_void,
+        w: c_ulong,
+        valuemask: c_ulong,
+        values: *mut libc::c_void,
+    ) -> c_ulong;
+    fn XPutImage(
+        display: *mut libc::c_void,
+        d: c_ulong,
+        gc: c_ulong,
+        image: *mut libc::c_void,
+        src_x: c_int,
+        src_y: c_int,
+        dest_x: c_int,
+        dest_y: c_int,
+        width: c_uint,
+        height: c_uint,
+    );
+    fn XCreateImage(
+        display: *mut libc::c_void,
+        visual: *mut libc::c_void,
+        depth: c_uint,
+        format: c_int,
+        offset: c_int,
+        data: *mut c_char,
+        width: c_uint,
+        height: c_uint,
+        bitmap_pad: c_int,
+        bytes_per_line: c_int,
+    ) -> *mut libc::c_void;
+    fn XPending(display: *mut libc::c_void) -> c_int;
+    fn XNextEvent(display: *mut libc::c_void, event_return: *mut libc::c_void);
+    fn XQueryPointer(
+        display: *mut libc::c_void,
+        w: c_ulong,
+        root_return: *mut c_ulong,
+        child_return: *mut c_ulong,
+        root_x_return: *mut c_int,
+        root_y_return: *mut c_int,
+        win_x_return: *mut c_int,
+        win_y_return: *mut c_int,
+        mask_return: *mut c_uint,
+    ) -> c_int;
+    fn XSelectInput(display: *mut libc::c_void, w: c_ulong, event_mask: c_long);
+    fn XStoreName(display: *mut libc::c_void, w: c_ulong, window_name: *const c_char);
+    fn XInternAtom(
+        display: *mut libc::c_void,
+        atom_name: *const c_char,
+        only_if_exists: c_int,
+    ) -> c_ulong;
+    fn XSetWMProtocols(
+        display: *mut libc::c_void,
+        w: c_ulong,
+        protocols: *mut c_ulong,
+        count: c_int,
+    );
+}
+
+/// One relative mouse movement to inject into the guest PS/2 controller.
+///
+/// `dy` is positive **downwards** (X11 convention); the caller is responsible
+/// for flipping it for `Machine::push_mouse` (which expects positive = up).
+pub struct MouseEvent {
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: u8, // bit 0 = left, bit 1 = middle, bit 2 = right
+    pub _wheel: i32,
+}
+
+pub struct X11 {
+    display: *mut libc::c_void,
+    window: c_ulong,
+    gc: c_ulong,
+    image: *mut libc::c_void,
+    width: c_int,
+    height: c_int,
+    /// Scratch pixel buffer copied into the XImage on each blit.
+    pixels: Vec<u32>,
+    last_x: c_int,
+    last_y: c_int,
+    has_last: bool,
+    buttons: u8,
+    wm_delete_window: c_ulong,
+    closed: bool,
+}
+
+impl X11 {
+    /// Open the X display (`$DISPLAY`) and create a window of the given size.
+    pub fn new(title: &str, width: u32, height: u32) -> Result<Self, String> {
+        unsafe {
+            let display = XOpenDisplay(std::ptr::null());
+            if display.is_null() {
+                return Err("cannot open X display (is $DISPLAY set?)".to_string());
+            }
+
+            let screen = XDefaultScreen(display);
+            let root = XRootWindow(display, screen);
+            let black = XBlackPixel(display, screen);
+
+            let window = XCreateSimpleWindow(
+                display, root, 0, 0, width, height, 0, black, black,
+            );
+
+            let title = std::ffi::CString::new(title).map_err(|e| e.to_string())?;
+            XStoreName(display, window, title.as_ptr());
+
+            XSelectInput(
+                display,
+                window,
+                BUTTON_PRESS_MASK
+                    | BUTTON_RELEASE_MASK
+                    | POINTER_MOTION_MASK
+                    | ENTER_WINDOW_MASK
+                    | LEAVE_WINDOW_MASK
+                    | STRUCTURE_NOTIFY_MASK,
+            );
+
+            let atom = XInternAtom(
+                display,
+                b"WM_DELETE_WINDOW\0".as_ptr() as *const c_char,
+                0,
+            );
+            XSetWMProtocols(display, window, &atom as *const c_ulong as *mut c_ulong, 1);
+
+            XMapWindow(display, window);
+            XFlush(display);
+
+            let mut pixels = vec![0u32; (width * height) as usize];
+            let image = XCreateImage(
+                display,
+                std::ptr::null_mut(),
+                24,
+                ZPIXMAP,
+                0,
+                pixels.as_mut_ptr() as *mut c_char,
+                width,
+                height,
+                32,
+                (width * 4) as c_int,
+            );
+            if image.is_null() {
+                XCloseDisplay(display);
+                return Err("XCreateImage failed".to_string());
+            }
+
+            let gc = XCreateGC(display, window, 0, std::ptr::null_mut());
+
+            Ok(Self {
+                display,
+                window,
+                gc,
+                image,
+                width: width as c_int,
+                height: height as c_int,
+                pixels,
+                last_x: 0,
+                last_y: 0,
+                has_last: false,
+                buttons: 0,
+                wm_delete_window: atom,
+                closed: false,
+            })
+        }
+    }
+
+    /// Copy the guest framebuffer (`BGRA8888`, `width × height`) into the
+    /// window and push it to the X server.
+    pub fn blit(&mut self, fb: &[u8]) {
+        unsafe {
+            let n = (self.width as usize) * (self.height as usize);
+            assert!(n * 4 <= fb.len(), "framebuffer too small for mode");
+            let src = fb.as_ptr() as *const u32;
+            for i in 0..n {
+                self.pixels[i] = *src.add(i);
+            }
+            XPutImage(
+                self.display,
+                self.window,
+                self.gc,
+                self.image,
+                0,
+                0,
+                0,
+                0,
+                self.width as c_uint,
+                self.height as c_uint,
+            );
+            XFlush(self.display);
+        }
+    }
+
+    /// Drain pending X11 events and report at most one mouse delta since the
+    /// last call. Returns `None` when nothing changed.
+    ///
+    /// The pointer position is polled with `XQueryPointer` so we get motion
+    /// even when the guest does not generate X events.
+    pub fn poll_mouse(&mut self) -> Option<MouseEvent> {
+        unsafe {
+            while XPending(self.display) > 0 {
+                let mut ev = [0u8; 24];
+                XNextEvent(self.display, ev.as_mut_ptr() as *mut libc::c_void);
+                let _evtype = ev[0] as c_int;
+                // A ClientMessage (e.g. WM_DELETE_WINDOW) means the user wants
+                // to close the window.
+                if _evtype == 33 {
+                    self.closed = true;
+                }
+            }
+
+            let mut root = 0u64;
+            let mut child = 0u64;
+            let mut rx = 0i32;
+            let mut ry = 0i32;
+            let mut _wx = 0i32;
+            let mut _wy = 0i32;
+            let mut mask = 0u32;
+            let ok = XQueryPointer(
+                self.display,
+                self.window,
+                &mut root as *mut u64 as *mut c_ulong,
+                &mut child as *mut u64 as *mut c_ulong,
+                &mut rx,
+                &mut ry,
+                &mut _wx,
+                &mut _wy,
+                &mut mask as *mut u32 as *mut c_uint,
+            );
+            if ok == 0 {
+                return None;
+            }
+
+            let buttons = (((mask & BUTTON1_MASK) != 0) as u8)
+                | (((mask & BUTTON2_MASK) != 0) as u8) << 1
+                | (((mask & BUTTON3_MASK) != 0) as u8) << 2;
+
+            if !self.has_last {
+                self.last_x = rx;
+                self.last_y = ry;
+                self.has_last = true;
+                self.buttons = buttons;
+                return None;
+            }
+
+            let dx = rx - self.last_x;
+            let dy = ry - self.last_y;
+            self.last_x = rx;
+            self.last_y = ry;
+
+            if dx == 0 && dy == 0 && buttons == self.buttons {
+                return None;
+            }
+            self.buttons = buttons;
+
+            Some(MouseEvent {
+                dx,
+                dy,
+                buttons,
+                _wheel: 0,
+            })
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.display.is_null() {
+                let _ = XCloseDisplay(self.display);
+            }
+        }
+    }
+}

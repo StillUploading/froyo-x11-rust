@@ -8,4 +8,4 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-# libX11 FFI (hand-written) lands in milestone M4; no crate deps yet.
+libc = { workspace = true }

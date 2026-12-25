@@ -7,7 +7,9 @@
 //!   the guest kernel console on standard output;
 //! - the default mode (no arguments) boots and opens the X11 window.
 
+use froyo_boot::{FB_HEIGHT, FB_WIDTH};
 use froyo_kvm::{cap, Kvm};
+use froyo_x11::X11;
 use std::io::Write;
 
 fn usage() -> ! {
@@ -83,6 +85,68 @@ fn boot(iso: &str, cmdline: &str, max_steps: u64) -> i32 {
                 return 1;
             }
         }
+        if steps % 5_000_000 == 0 {
+            let _ = std::io::stdout().flush();
+            let rip = machine.vcpu().get_regs().map(|r| r.rip).unwrap_or(0);
+            eprintln!(
+                "[boot] {:.1}s exits={steps} io={} hlt={} rip={rip:#x}",
+                start.elapsed().as_secs_f64(),
+                machine.io_count,
+                machine.halted_count
+            );
+        }
+    }
+}
+
+fn run_window(iso: &str, cmdline: &str) -> i32 {
+    println!("froyo: booting {iso} (X11 window)");
+    let mut machine = match froyo_vmm::Machine::new(iso, cmdline) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[fail] {e}");
+            return 1;
+        }
+    };
+    println!(
+        "[boot] kernel {} | payload {} B | initrd {} B | cmdline: {cmdline}",
+        machine.boot.version, machine.boot.payload_len, machine.boot.initrd_len
+    );
+
+    let mut x11 = match X11::new("froyo-x11-rust — Android 2.2 (Froyo)", FB_WIDTH, FB_HEIGHT) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("[fail] {e}");
+            return 1;
+        }
+    };
+
+    let mut steps = 0u64;
+    let start = std::time::Instant::now();
+    loop {
+        match machine.step() {
+            Ok(froyo_vmm::Step::Running | froyo_vmm::Step::Halted) => {}
+            Ok(froyo_vmm::Step::Shutdown) => {
+                println!("[boot] guest shut down after {steps} exits");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("[fail] {e}");
+                return 1;
+            }
+        }
+        steps += 1;
+
+        x11.blit(machine.fb());
+        if let Some(ev) = x11.poll_mouse() {
+            // X11: dy positive = down; push_mouse expects positive = up.
+            machine.push_mouse(ev.dx, -ev.dy, ev.buttons, ev._wheel);
+        }
+
+        if x11.closed() {
+            println!("[boot] window closed by user after {steps} exits");
+            return 0;
+        }
+
         if steps % 5_000_000 == 0 {
             let _ = std::io::stdout().flush();
             let rip = machine.vcpu().get_regs().map(|r| r.rip).unwrap_or(0);
@@ -210,7 +274,7 @@ fn main() {
             usage();
         }
         [flag, iso] if flag == "--boot" => boot(iso, &cmdline, u64::MAX),
-        [] => boot(default_iso, &cmdline, u64::MAX),
+        [] => run_window(default_iso, &cmdline),
         _ => usage(),
     };
     std::process::exit(code);
