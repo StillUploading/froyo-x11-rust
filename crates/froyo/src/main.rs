@@ -150,7 +150,7 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
             return 0;
         }
 
-        if steps % 5_000_000 == 0 {
+        if steps % 1_000_000 == 0 {
             let _ = std::io::stdout().flush();
             let rip = machine.vcpu().get_regs().map(|r| r.rip).unwrap_or(0);
             eprintln!(
@@ -172,10 +172,13 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
                         }
                     }
                 }
+                eprintln!(
+                    "[fb] scan after {steps} exits: non_zero={non_zero} (fb_active={fb_active})",
+                );
                 if non_zero > 0 {
                     fb_active = true;
                     eprintln!(
-                        "[fb] activity detected after {steps} exits ({:.1}s) — guest drawing to LFB",
+                        "[fb] ACTIVITY detected after {steps} exits ({:.1}s) — guest drawing to LFB",
                         start.elapsed().as_secs_f64()
                     );
                 }
