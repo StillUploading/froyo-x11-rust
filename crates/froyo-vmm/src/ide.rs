@@ -61,9 +61,6 @@ pub struct Ide {
     packet_len: usize,
     data: Vec<u8>,
     pos: usize,
-    /// DRQ needs to be reasserted on next status read (port 7).
-    /// Used to toggle DRQ between sectors in multi-sector PIO reads.
-    drq_pending: bool,
     /// Sense data returned by the next REQUEST SENSE.
     sense: [u8; 18],
     /// Pending IRQ14 edge to deliver to the in-kernel PIC.
@@ -91,7 +88,6 @@ impl Ide {
             packet_len: 0,
             data: Vec::new(),
             pos: 0,
-            drq_pending: false,
             sense: [0; 18],
             irq_pending: false,
             trace,
@@ -110,7 +106,6 @@ impl Ide {
         self.phase = Phase::Idle;
         self.data.clear();
         self.pos = 0;
-        self.drq_pending = false;
         self.packet_len = 0;
     }
 
@@ -160,7 +155,7 @@ impl Ide {
         // The byte count field is 16-bit; if we have more than 65535 bytes we
         // saturate at 0xFFFF.  libata keeps reading while DRQ is set, so the
         // exact count is only a hint.
-        let n = data.len();
+        let n = data.len().min(0xFFFF);
         self.data = data;
         self.status = ST_DATA;
         self.error = 0;
@@ -224,19 +219,6 @@ impl Ide {
                             self.data.clear();
                             self.pos = 0;
                             self.raise_irq();
-                        } else if self.pos % 2048 == 0 {
-                            // End of a 2048-byte sector: toggle DRQ off, raise
-                            // IRQ. DRQ will be reasserted on next status read
-                            // (port 7) via drq_pending.
-                            self.status = ST_READY;
-                            self.sector_count = 0x02;
-                            self.lba_mid =
-                                ((self.data.len() - self.pos) as u32 & 0xFF) as u8;
-                            self.lba_high =
-                                (((self.data.len() - self.pos) as u32 >> 8) & 0xFF)
-                                as u8;
-                            self.drq_pending = true;
-                            self.raise_irq();
                         }
                         out
                     }
@@ -250,14 +232,7 @@ impl Ide {
             4 => self.lba_mid as u32,
             5 => self.lba_high as u32,
             6 => self.dev_head as u32,
-            7 => {
-                // Status port: if drq_pending, reassert DRQ for next sector.
-                if self.drq_pending {
-                    self.status = ST_READY | ST_DRQ;
-                    self.drq_pending = false;
-                }
-                self.status as u32
-            }
+            7 => self.status as u32,
             _ => 0xFF,
         }
     }
@@ -455,11 +430,11 @@ impl Ide {
                 } else if len == 0 {
                     self.good_no_data();
                 } else {
-                    // Provide exactly one 2048-byte sector per READ(10).
-                    // libata re-emits the command for each subsequent sector,
-                    // which keeps the DRQ/IRQ handshake in sync.
-                    let start = lba as u64 * 2048;
-                    let data = iso.read(lba, 2048);
+                    // Provide all requested sectors in one PIO buffer. Cap at
+                    // 16 sectors (32768 bytes) to keep the ATAPI byte count
+                    // within the 16-bit limit (0xFFFF).
+                    let len = len.min(16);
+                    let data = iso.read(lba, len as u64 * 2048);
                     self.good_data(data);
                 }
             }
