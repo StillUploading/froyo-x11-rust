@@ -170,15 +170,17 @@ docs/
       implemented but temporarily reverted because it broke kernel boot)
 - [ ] **M6 — End-to-end integration** (Android `/init` → `switch_root`, UI in a
       window, mouse interaction) — **blocked**:
-      - IDE hard disk emulation (secondary channel `0x170`, IRQ15) works; libata
-        detects `ata2`, `IDENTIFY DEVICE` OK. But `sd_mod` is not in the initrd
-        and not built-in to the kernel, so `/dev/sda` cannot be mounted.
-      - CD-ROM ATAPI `READ(10)` works sector-by-sector, but squashfs
-        `system.sfs` (81 MB) reads corrupt: `zlib_inflate error`. Likely a
-        DRQ/IRQ handshake timing issue in the ATAPI PIO emulation for
-        multi-sector reads.
-      - Once the guest rootfs is mounted, `switch_root /android /init` should
-        start Android and draw on `/dev/fb0` → X11 window.
+      - `switch_root /android /init` works: Android `init` starts in userspace,
+        all `/system/bin/*` services are found, no soft lockup.
+      - **No framebuffer activity**: vesafb does not bind to the shared-memory
+        LFB at `0x30000000`, SurfaceFlinger never draws, X11 window stays black.
+      - Likely fix: force a VESA video mode via cmdline (`vga=791` = mode 0x1FF
+        matching the mini BIOS synthetic mode) so vesafb binds to the LFB; or
+        add an LFB memory-access tracer to confirm whether the kernel ever
+        writes to the framebuffer memslot.
+      - IDE hard disk emulation (secondary channel `0x170`, IRQ15) works but
+        `sd_mod` is not built-in / not in the initrd, so `/dev/sda` cannot be
+        mounted (unused path — Android boots from CD-ROM).
 
 Each milestone is a separate commit.
 
