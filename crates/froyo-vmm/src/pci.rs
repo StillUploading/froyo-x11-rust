@@ -7,6 +7,7 @@
 //! | 00:00.0| i440FX host bridge| 8086:1237   | no BARs                            |
 //! | 00:01.0| PIIX3 ISA bridge  | 8086:7000   | multifunction (header type 0x80)   |
 //! | 00:01.1| PIIX3 IDE         | 8086:7010   | legacy mode, BMIDE BAR4 = 0xC000   |
+//! | 00:02.0| VGA controller    | 1234:1111   | BAR0 = LFB at 0x3000_0000 (8 MiB)  |
 //!
 //! Everything else reads as `0xFFFFFFFF` (no device).
 
@@ -23,6 +24,8 @@ pub struct PciConfig {
     functions: Vec<Function>,
     /// Bus-master IDE BAR (we accept writes and ignore them).
     pub bmide_base: u16,
+    /// VGA LFB BAR base (memory space), or 0 when not yet programmed by the guest.
+    pub vga_base: u32,
 }
 
 fn put16(buf: &mut [u8; 256], off: usize, v: u16) {
@@ -73,19 +76,31 @@ fn ide_bar_size(dev: u8, func: u8, reg: usize) -> Option<u32> {
     }
 }
 
+/// Size in bytes of the VGA controller's BAR0 (memory space), or `None` when
+/// the register is not a VGA BAR.  The LFB is 8 MiB at 0x3000_0000, so the BAR
+/// alignment is 8 MiB.
+fn vga_bar_size(dev: u8, func: u8, reg: usize) -> Option<u32> {
+    if dev != 2 || func != 0 {
+        return None;
+    }
+    if reg == 0x10 {
+        Some(0x0080_0000) // 8 MiB
+    } else {
+        None
+    }
+}
+
 fn cfg_dword(f: &Function, reg: usize) -> u32 {
     u32::from_le_bytes(f.cfg[reg..reg + 4].try_into().unwrap())
 }
 
 fn read_bar_dword(f: &Function, reg: usize) -> u32 {
-    match ide_bar_size(f.dev, f.func, reg) {
-        Some(_) => {
-            // The stored base is aligned on write; a sizing write of
-            // 0xffffffff leaves the size mask in the low bits (bit 0 stays
-            // set for I/O space), so reading it back reports the BAR size.
-            cfg_dword(f, reg)
-        }
-        None => 0,
+    // IDE BARs (I/O space) and the VGA BAR0 (memory space) keep their
+    // programmed base; everything else reads as zero.
+    if ide_bar_size(f.dev, f.func, reg).is_some() || vga_bar_size(f.dev, f.func, reg).is_some() {
+        cfg_dword(f, reg)
+    } else {
+        0
     }
 }
 
@@ -121,14 +136,25 @@ impl PciConfig {
         ide[0x41] = 0x80;
         ide[0x43] = 0x80;
 
+        // 00:02.0 — VGA compatible controller (Cirrus Logic compatible).
+        // BAR0 points at the shared-memory LFB (0x3000_0000, 8 MiB).
+        let mut vga = header(0x1234, 0x1111, 0x03, 0x00, 0x00, 0x02, 0x00);
+        put32(&mut vga, 0x10, 0x3000_0000); // BAR0: LFB (memory space, bit 0 = 0)
+        put16(&mut vga, 0x2C, 0x1234); // subsystem vendor
+        put16(&mut vga, 0x2E, 0x1111); // subsystem id
+        vga[0x3C] = 9;  // interrupt line (IRQ9)
+        vga[0x3D] = 0x01; // interrupt pin INTA#
+
         PciConfig {
             addr: 0,
             functions: vec![
                 Function { dev: 0, func: 0, cfg: host },
                 Function { dev: 1, func: 0, cfg: isa },
                 Function { dev: 1, func: 1, cfg: ide },
+                Function { dev: 2, func: 0, cfg: vga },
             ],
             bmide_base: 0xC000,
+            vga_base: 0x3000_0000,
         }
     }
 
@@ -173,6 +199,16 @@ impl PciConfig {
             // and keep their programmed base.
             let bar_region = (0x10..=0x27).contains(&reg) || reg == 0x30;
             if bar_region {
+                // VGA BAR0 is memory space (bit 0 = 0); IDE BARs are I/O space
+                // (bit 0 = 1).  Handle them separately.
+                if let Some(bar_size) = vga_bar_size(f.dev, f.func, reg) {
+                    if size == 4 && lane == 0 {
+                        let base = value & !(bar_size - 1);
+                        f.cfg[reg..reg + 4].copy_from_slice(&base.to_le_bytes());
+                        self.vga_base = base;
+                    }
+                    return 0;
+                }
                 if let Some(bar_size) = ide_bar_size(f.dev, f.func, reg) {
                     if size == 4 && lane == 0 {
                         let base = (value & !(bar_size - 1)) | 1;
