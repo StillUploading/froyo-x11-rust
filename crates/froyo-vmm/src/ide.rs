@@ -210,8 +210,9 @@ impl Ide {
                         }
                         self.pos += size as usize;
                         if self.pos >= self.data.len() {
+                            // All data delivered: clear DRQ, raise IRQ.
                             self.status = ST_READY;
-                            self.sector_count = 0x03;
+                            self.sector_count = 0x01;
                             self.lba_mid = 0;
                             self.lba_high = 0;
                             self.phase = Phase::Idle;
