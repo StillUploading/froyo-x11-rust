@@ -175,6 +175,13 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
                 eprintln!(
                     "[fb] scan after {steps} exits: non_zero={non_zero} (fb_active={fb_active})",
                 );
+                // Dump the first 4 u32 of the LFB to see if the guest writes
+                // anything at all to the shared-memory framebuffer.
+                let fb = machine.fb();
+                let first4: Vec<u32> = fb.chunks(4).take(4).map(|c| {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                }).collect();
+                eprintln!("[fb] LFB first4={first4:?}");
                 if non_zero > 0 {
                     fb_active = true;
                     eprintln!(
