@@ -148,16 +148,20 @@ impl Ide {
     }
 
     fn good_data(&mut self, data: Vec<u8>) {
-        // PIO data-in is one DRQ block of at most 65534 bytes.  The ATAPI
-        // byte count is carried in Cylinder Low/High, and Sector Count is
-        // the Interrupt Reason register: 0x02 = data-in (CoD=0, IO=1).
-        let n = data.len().min(0xFFFE);
-        self.data = data[..n].to_vec();
+        // PIO data-in: send all data.  The ATAPI byte count is carried in
+        // Cylinder Low/High (lba_mid/lba_high), and Sector Count is the
+        // Interrupt Reason register: 0x02 = data-in (CoD=0, IO=1).
+        //
+        // The byte count field is 16-bit; if we have more than 65535 bytes we
+        // saturate at 0xFFFF.  libata keeps reading while DRQ is set, so the
+        // exact count is only a hint.
+        let n = data.len();
+        self.data = data;
         self.status = ST_DATA;
         self.error = 0;
         self.sector_count = 0x02;
-        self.lba_mid = (n & 0xFF) as u8;
-        self.lba_high = (n >> 8) as u8;
+        self.lba_mid = (n as u32 & 0xFF) as u8;
+        self.lba_high = ((n as u32 >> 8) & 0xFF) as u8;
         self.pos = 0;
         self.phase = Phase::DataIn;
         self.raise_irq();
