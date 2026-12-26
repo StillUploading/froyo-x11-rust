@@ -293,8 +293,10 @@ pub fn setup(
 
 /// Full default command line used by the launcher (console on ttyS0 for logs
 /// plus the Android-x86 parameters from the ISO's `isolinux.cfg`).
+/// `video=-16` removed so the VESA framebuffer (LFB at 0x30000000) can be
+/// detected and used by vesafb / Android SurfaceFlinger.
 pub const DEFAULT_CMDLINE: &str = "initrd=/initrd.img root=/dev/ram0 \
-androidboot_hardware=generic_x86 acpi_sleep=s3_bios,s3_mode video=-16 quiet \
+androidboot_hardware=generic_x86 acpi_sleep=s3_bios,s3_mode quiet \
 SRC= DATA= DPI=240 console=ttyS0,115200 console=tty0";
 
 #[cfg(test)]
