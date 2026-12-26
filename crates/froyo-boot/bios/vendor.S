@@ -176,8 +176,7 @@ int10_handler:
 .Lvesa_set_mode:
     movl FR_EBX(%bp), %eax
     andl $0x01ff, %eax
-    cmpl $0x01ff, %eax
-    jne .Lvesa_fail
+    # Accept any VBE mode number (vesafb may try several before settling).
     movw $0x01ff, current_mode
     movl $0x004f, FR_EAX(%bp)
     jmp .Ldone
