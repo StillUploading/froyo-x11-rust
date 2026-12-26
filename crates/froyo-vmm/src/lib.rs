@@ -415,10 +415,16 @@ impl Machine {
             0x3F8..=0x3FF => self.serial.write(port - 0x3F8, value as u8),
             0x1F0..=0x1F7 | 0x3F6 => self.ide.write(&self.iso, port, size, value),
             0xC000..=0xC007 => self.ide.write(&self.iso, port, size, value),
-            // IDE secondary channel (hard disk)
-            0x170..=0x177 | 0x376 => {
+            // IDE secondary channel command block (0x170-0x177)
+            0x170..=0x177 => {
                 if let Some(ref mut hdd) = self.hdd {
                     hdd.write_cmd((port - 0x170) as u16, value as u8);
+                }
+            }
+            // IDE secondary channel device control (0x376): soft reset, nIEN.
+            0x376 => {
+                if let Some(ref mut hdd) = self.hdd {
+                    hdd.write_devctl(value as u8);
                 }
             }
             0x60 | 0x64 => self.i8042.write(port, value as u8),
