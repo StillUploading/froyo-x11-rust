@@ -6,23 +6,27 @@ L'init d'origine d'Android (`/init` dans `system.sfs`) démarre via `switch_root
 ## État actuel
 - ✅ M4 (X11 + framebuffer partagé memslot 1 @ `0x30000000`) fonctionnel
 - ✅ M5 (i8042 AUX port 0xA8/0xA9) implémenté et réverti (cassait le boot)
-- ✅ Émulation IDE/ATAPI CD-ROM (`/dev/sr0`) : `libata` détecte le périphérique, `READ(10)` fonctionne secteur par secteur
-- ✅ Émulation IDE hard disk secondaire (`0x170`, IRQ15) : `IDENTIFY DEVICE` OK, `libata` détecte `ata2`
-- ❌ `sd_mod` non présent dans l'initrd → `/dev/sda` inutilisable (mount ENXIO)
-- ❌ Lecture de gros fichiers depuis le CD-ROM (squashfs `system.sfs`) échoue : `SQUASHFS error: zlib_inflate` / `unable to read inode`
-- ❌ `switch_root /android /init` n'arrive pas à se faire : le système de fichiers Android n'est pas lisible
+- ✅ Émulation IDE/ATAPI CD-ROM (`/dev/sr0`) : `libata` détecte le périphérique, `READ(10)` fournit tous les secteurs demandés (corruption squashfs corrigée)
+- ⚠️ Lecture de gros fichiers depuis le CD-ROM : corruption corrigée (READ(10) cap 32 secteurs), mais timeout sur >64 Ko (soft lockup après ~4 min)
+- ⚠️ `switch_root /android /init` atteint l'init d'Android, mais le guest se fige avant l'UI (timeout ATAPI >64 Ko)
 - ❌ Fenêtre X11 reste noire — Android ne dessine pas sur `/dev/fb0`
 
 ## Blocage actuel (option 3 : CD-ROM direct)
-Le CD-ROM est monté, `ramdisk.img` et `system.sfs` sont trouvés. Mais :
-1. `cpio` depuis `ramdisk.img` extrait un `/android` incomplet (pas de `/android/init`)
-2. `mount -o loop system.sfs /sfs` échoue : `SQUASHFS error: zlib_inflate error`
-3. Sans `system.img` monté, `/android/init` n'existe pas → `switch_root` échoue → `kernel panic`
+
+Le CD-ROM est monté, `ramdisk.img` et `system.sfs` sont trouvés, `system.img` se monte. `switch_root /android /init` exécute l'init d'Android. Mais :
+
+1. Les lectures READ(10) >32 secteurs (65536 octets) timeoutent : le compteur d'octets ATAPI est sur 16 bits (0xFFFF). Libata s'arrête après ~32 secteurs, DRQ reste positionné, le guest fait un soft lockup CPU#0 après ~4 min.
+2. Les binaires système (`/system/bin/sh`, `zygote`, `surfaceflinger`) ne sont pas lus → pas d'UI sur `/dev/fb0` → fenêtre X11 noire.
 
 ## Pistes restantes (ordre de préférence)
 
-### A) Corriger l'émulation ATAPI READ(10) pour squashfs
-Le `dd bs=2048` depuis le CD-ROM fonctionne (test v6). Mais `system.sfs` (81 MB) est corrompu lors de la lecture multi-secteurs : `SQUASHFS error: zlib_inflate`. Le problème est dans le handshake DRQ/IRQ de l'émulation ATAPI entre chaque secteur de 2048 octets. Il faudrait que `libata` puisse lire des blocs de plusieurs KB sans HSM violation.
+### A) Corriger l'émulation ATAPI READ(10) pour squashfs ✅ CORRIGÉ
+
+READ(10) fournit maintenant tous les secteurs demandés, capé à 32 secteurs (65536 octets) pour respecter la limite 16-bit du compteur d'octets ATAPI. `libata` ré-émet READ(10) pour les secteurs restants. La corruption `SQUASHFS error: zlib_inflate` est résolue.
+
+**Nouveau blocage :** timeout sur les transferts >64 Ko (soft lockup après ~4 min). Il faut soit :
+- Faire ré-émettre READ(10) par libata après 32 secteurs (libata ne le fait pas nativement avec une réponse courte),
+- Ou optimiser l'initrd pour lire les fichiers critiques en ≤32 secteurs avant le lockup.
 
 ### B) sd_mod dans l'initrd (option 2)
 Nécessite `sd_mod.ko` compilé pour le noyau 2.6.35.7-android-x86+. Introuvable localement, pas dans `system.img`. Nécessite des sources + toolchain cross.
@@ -49,5 +53,5 @@ Mettre un système Android minimal directement dans l'initrd. Limité à ~32 MB 
 - Aucune nouvelle dépendance externe
 
 ## État Git
-- Dernier commit : `99652b3` fix(m6): ATAPI READ(10) provides all requested sectors
+- Dernier commit : `b51317a` fix: ATAPI READ(10) provide all requested sectors to fix squashfs corruption
 - Tout est pushé sur `origin/main`

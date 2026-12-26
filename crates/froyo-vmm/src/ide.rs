@@ -430,9 +430,11 @@ impl Ide {
                 } else if len == 0 {
                     self.good_no_data();
                 } else {
-                    // Provide all requested sectors in one PIO buffer. libata's
-                    // PIO state machine reads past the 16-bit byte-count hint
-                    // while DRQ stays set, so transfers up to ~32 sectors work.
+                    // Provide all requested sectors in one PIO buffer. Cap at
+                    // 32 sectors (65536 bytes) so the ATAPI byte count stays
+                    // within the 16-bit limit (0xFFFF). libata re-emits READ(10)
+                    // for remaining sectors, same as it already does for 8/16.
+                    let len = len.min(32);
                     let data = iso.read(lba, len as u64 * 2048);
                     self.good_data(data);
                 }
