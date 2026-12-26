@@ -373,6 +373,27 @@ impl Machine {
             0x60 | 0x64 => self.i8042.read(port) as u32,
             // CMOS
             0x71 => self.cmos.read_data() as u32,
+            // VGA registers (0x3C0-0x3DF): attribute controller, sequencer,
+            // DAC, graphics controller, CRTC.  Return sensible defaults so
+            // vesafb can probe the controller without failing.
+            0x3C0..=0x3DF => {
+                // VGA Misc Output Register (0x3CC) bit 2-3 = clock select,
+                // bit 5 = page select, bit 7 = polarity.  Return a sane
+                // default (color mode, 28 MHz clock).
+                if port == 0x3CC {
+                    return 0xE3;
+                }
+                // Feature Control Register (0x3CA) default.
+                if port == 0x3CA {
+                    return 0x01;
+                }
+                // Input Status Register 0 (0x3C2) / 1 (0x3DA): vertical
+                // retrace bit (bit 3) = 0 (not in retrace).
+                if port == 0x3C2 || port == 0x3DA {
+                    return 0x08;
+                }
+                0
+            }
             // PCI config data
             0xCFC..=0xCFF => self.pci.access_data(false, size, (port - 0xCFC) as u8, 0),
             // PCI config address latch is readable back (mechanism #1 probe).
@@ -430,6 +451,9 @@ impl Machine {
             0x60 | 0x64 => self.i8042.write(port, value as u8),
             0x70 => self.cmos.write_index(value as u8),
             0x71 => self.cmos.write_data(value as u8),
+            // VGA registers (0x3C0-0x3DF): ignore writes; read defaults are
+            // handled in io_in_inner.
+            0x3C0..=0x3DF => {}
             0xCF8..=0xCFB => {
                 // Config address latch: assemble the 32-bit value from any
                 // access size/offset, then latch it into the PCI root.
