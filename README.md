@@ -7,11 +7,11 @@ No QEMU. No CPU emulation (TCG). No Wine. No compatibility shims. Just a small,
 modular Virtual Machine Monitor (VMM) that talks to `/dev/kvm` directly and renders
 the guest framebuffer into an X11 window.
 
-> **Status:** early development — the **kernel boots to userspace** under native
-> KVM (serial console on `ttyS0`, `sr0` CD-ROM attached via an emulated PIIX IDE
-> controller). Display, mouse and the X11 window are the next milestones.
-> See the [roadmap](#roadmap) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-> for the full technical design.
+> **Status:** kernel boots to userspace under native KVM (serial console on
+> `ttyS0`, `sr0` CD-ROM attached via emulated PIIX IDE controller). X11 window
+> renders the shared-memory guest framebuffer, but **Android UI does not yet
+> display** (M6 blocked — see Roadmap below). See the [roadmap](#roadmap) and
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical design.
 
 ---
 
@@ -164,12 +164,21 @@ docs/
       CMOS/rtc, i8042 (keyboard), custom debug initrd support
 - [x] **M3 — Storage**: PIIX IDE + ATAPI CD-ROM; PCI enumeration and the
       guest's `ata_piix`/`sr0` stack working unmodified
-- [ ] **M4 — Framebuffer + X11** (mini VESA BIOS `int 10h`, shared-memory LFB,
-      vesafb `/dev/fb0`, X11 window)
+- [x] **M4 — Framebuffer + X11** (mini VESA BIOS `int 10h`, shared-memory LFB,
+      vesafb `/dev/fb0`, X11 window blitting guest pixels)
 - [ ] **M5 — Input** (i8042 AUX/mouse → evdev → EventHub; AUX port support is
-      the current gap)
+      implemented but temporarily reverted because it broke kernel boot)
 - [ ] **M6 — End-to-end integration** (Android `/init` → `switch_root`, UI in a
-      window, mouse interaction)
+      window, mouse interaction) — **blocked**:
+      - IDE hard disk emulation (secondary channel `0x170`, IRQ15) works; libata
+        detects `ata2`, `IDENTIFY DEVICE` OK. But `sd_mod` is not in the initrd
+        and not built-in to the kernel, so `/dev/sda` cannot be mounted.
+      - CD-ROM ATAPI `READ(10)` works sector-by-sector, but squashfs
+        `system.sfs` (81 MB) reads corrupt: `zlib_inflate error`. Likely a
+        DRQ/IRQ handshake timing issue in the ATAPI PIO emulation for
+        multi-sector reads.
+      - Once the guest rootfs is mounted, `switch_root /android /init` should
+        start Android and draw on `/dev/fb0` → X11 window.
 
 Each milestone is a separate commit.
 
