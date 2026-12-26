@@ -1,22 +1,3 @@
-# Build artifacts
-/target
-**/*.rs.bk
-
-# Reassembled BIOS object (vendor.bin is committed, the intermediate is not)
-crates/froyo-boot/bios/vendor.o
-
-# Android / guest binaries — provided out-of-band, NEVER commit these.
-# (reference media: see README.md for provenance + SHA-1)
-*.iso
-*.apk
-*.sfs
-*.img
-system/
-android/
-
-# Editor / OS droppings
-*.swp
-*~
-.DS_Store
-# Redundant binary metadata (the .xml carries the same info)
-*.sqlite
+logo.png
+target/
+/tmp/opencode/
