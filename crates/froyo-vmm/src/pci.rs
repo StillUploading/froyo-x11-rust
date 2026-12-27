@@ -8,6 +8,7 @@
 //! | 00:01.0| PIIX3 ISA bridge  | 8086:7000   | multifunction (header type 0x80)   |
 //! | 00:01.1| PIIX3 IDE         | 8086:7010   | legacy mode, BMIDE BAR4 = 0xC000   |
 //! | 00:02.0| VGA controller    | 1234:1111   | BAR0 = LFB at 0x3000_0000 (8 MiB)  |
+//! | 00:03.0| NE2000 NIC        | 10ec:8029   | BAR0 = 32-byte I/O window, IRQ11   |
 //!
 //! Everything else reads as `0xFFFFFFFF` (no device).
 
@@ -26,6 +27,8 @@ pub struct PciConfig {
     pub bmide_base: u16,
     /// VGA LFB BAR base (memory space), or 0 when not yet programmed by the guest.
     pub vga_base: u32,
+    /// NE2000 I/O BAR base (port space).
+    pub nic_base: u16,
 }
 
 fn put16(buf: &mut [u8; 256], off: usize, v: u16) {
@@ -90,6 +93,15 @@ fn vga_bar_size(dev: u8, func: u8, reg: usize) -> Option<u32> {
     }
 }
 
+/// Size in bytes of the NE2000's BAR0 (I/O space).
+fn nic_bar_size(dev: u8, func: u8, reg: usize) -> Option<u32> {
+    if dev == 3 && func == 0 && reg == 0x10 {
+        Some(0x20)
+    } else {
+        None
+    }
+}
+
 fn cfg_dword(f: &Function, reg: usize) -> u32 {
     u32::from_le_bytes(f.cfg[reg..reg + 4].try_into().unwrap())
 }
@@ -97,7 +109,10 @@ fn cfg_dword(f: &Function, reg: usize) -> u32 {
 fn read_bar_dword(f: &Function, reg: usize) -> u32 {
     // IDE BARs (I/O space) and the VGA BAR0 (memory space) keep their
     // programmed base; everything else reads as zero.
-    if ide_bar_size(f.dev, f.func, reg).is_some() || vga_bar_size(f.dev, f.func, reg).is_some() {
+    if ide_bar_size(f.dev, f.func, reg).is_some()
+        || vga_bar_size(f.dev, f.func, reg).is_some()
+        || nic_bar_size(f.dev, f.func, reg).is_some()
+    {
         cfg_dword(f, reg)
     } else {
         0
@@ -145,6 +160,14 @@ impl PciConfig {
         vga[0x3C] = 9;  // interrupt line (IRQ9)
         vga[0x3D] = 0x01; // interrupt pin INTA#
 
+        // 00:03.0 — Realtek RTL8029 / NE2000-compatible NIC (I/O PIO only).
+        let mut nic = header(0x10ec, 0x8029, 0x02, 0x00, 0x00, 0x00, 0x00);
+        put32(&mut nic, 0x10, 0x0000_C101); // BAR0: 32-byte I/O window at 0xC100
+        put16(&mut nic, 0x2C, 0x10ec); // subsystem vendor
+        put16(&mut nic, 0x2E, 0x8029); // subsystem id
+        nic[0x3C] = 11; // interrupt line (IRQ11)
+        nic[0x3D] = 0x02; // interrupt pin INTC# (PIRQ C routed to IRQ11 above)
+
         PciConfig {
             addr: 0,
             functions: vec![
@@ -152,9 +175,11 @@ impl PciConfig {
                 Function { dev: 1, func: 0, cfg: isa },
                 Function { dev: 1, func: 1, cfg: ide },
                 Function { dev: 2, func: 0, cfg: vga },
+                Function { dev: 3, func: 0, cfg: nic },
             ],
             bmide_base: 0xC000,
             vga_base: 0x3000_0000,
+            nic_base: 0xC100,
         }
     }
 
@@ -217,6 +242,15 @@ impl PciConfig {
                             self.bmide_base = (base & 0xFFF0) as u16;
                         }
                     }
+                    return 0;
+                }
+                if let Some(bar_size) = nic_bar_size(f.dev, f.func, reg) {
+                    if size == 4 && lane == 0 {
+                        let base = (value & !(bar_size - 1)) | 1;
+                        f.cfg[reg..reg + 4].copy_from_slice(&base.to_le_bytes());
+                        self.nic_base = (base & 0xFFE0) as u16;
+                    }
+                    return 0;
                 }
                 return 0;
             }
@@ -274,8 +308,11 @@ mod tests {
         assert_eq!(pci.access_data(false, 4, 0, 0), 0x0101_8002);
         // subclass/class word at lane 2 must be 0x0101, not the low word.
         assert_eq!(pci.access_data(false, 2, 2, 0), 0x0101);
-        // absent function (dev 2 is the VGA controller; dev 3 is empty)
+        // NIC at 00:03.0
         pci.write_addr(0x8000_0000 | (3 << 11));
+        assert_eq!(pci.access_data(false, 4, 0, 0), 0x8029_10ec);
+        // absent function (dev 4 is empty)
+        pci.write_addr(0x8000_0000 | (4 << 11));
         assert_eq!(pci.access_data(false, 4, 0, 0), 0xFFFF_FFFF);
     }
 

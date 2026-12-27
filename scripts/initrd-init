@@ -53,6 +53,39 @@ ln -sfn ../system/lib/modules /lib
 # Sound card for mediaserver/AudioFlinger (snd-dummy).
 modprobe snd-dummy 2>&1
 
+# NE2000-compatible NIC -> eth0, backed by slirp4netns on the host.
+modprobe ne2k-pci 2>&1
+
+# Start DHCP on eth0 and publish the DHCP DNS servers as Android net.dns*
+# properties (Froyo's stock dhcpcd service is disabled and only sets
+# dhcp.eth0.* properties).
+cat > /android/dnsprop.sh <<'EOS'
+#!/system/bin/sh
+i=0
+while [ $i -lt 30 ]; do
+    if [ "$(getprop dhcp.eth0.result)" = "ok" ]; then
+        d1=$(getprop dhcp.eth0.dns1)
+        d2=$(getprop dhcp.eth0.dns2)
+        [ -n "$d1" ] && setprop net.dns1 "$d1"
+        [ -n "$d2" ] && setprop net.dns2 "$d2"
+        setprop net.dnschange 1
+        exit 0
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+EOS
+chmod 755 /android/dnsprop.sh
+cat >> /android/init.rc <<'EOS'
+
+service dnsprop /system/bin/sh /dnsprop.sh
+    oneshot
+
+on boot
+    start dhcpcd
+    start dnsprop
+EOS
+
 echo "=== switch_root /android /init ==="
 exec switch_root /android /init
 while :; do sleep 5; done

@@ -31,6 +31,8 @@ pub mod cmos;
 pub mod i8042;
 pub mod ide;
 pub mod hdd;
+pub mod net;
+pub mod nic;
 pub mod pci;
 pub mod serial;
 
@@ -169,6 +171,8 @@ pub struct Machine {
     pub(crate) ide: ide::Ide,
     pub(crate) hdd: Option<hdd::Hdd>,
     pub(crate) i8042: i8042::I8042,
+    pub(crate) nic: nic::Ne2000,
+    pub(crate) net: Option<net::NetBackend>,
     pub(crate) pci: pci::PciConfig,
     pub(crate) cmos: cmos::Cmos,
     /// Boot facts (for logs).
@@ -246,6 +250,11 @@ impl Machine {
         if hdd.is_some() {
             eprintln!("[hdd] secondary-channel IDE hard disk enabled");
         }
+        let net = if std::env::var("FROYO_NO_NET").is_ok() {
+            None
+        } else {
+            net::NetBackend::spawn()
+        };
         Ok(Machine {
             kvm,
             vm,
@@ -256,6 +265,8 @@ impl Machine {
             ide: ide::Ide::new(),
             hdd,
             i8042: i8042::I8042::new(),
+            nic: nic::Ne2000::new(),
+            net,
             pci: pci::PciConfig::new(),
             cmos: cmos::Cmos::new(),
             boot,
@@ -320,6 +331,27 @@ impl Machine {
         if let Some(irq) = self.i8042.take_irq() {
             self.pulse_irq(irq);
         }
+        if let Some(irq) = self.nic.take_irq() {
+            self.pulse_irq(irq);
+        }
+    }
+
+    /// Flush guest frames to the user-mode backend and deliver received
+    /// frames into the NE2000 receive ring.
+    fn poll_network(&mut self) {
+        while let Some(frame) = self.nic.take_tx() {
+            if let Some(ref mut net) = self.net {
+                net.send_frame(&frame);
+            }
+        }
+        if let Some(ref mut net) = self.net {
+            for _ in 0..64 {
+                match net.recv_frame() {
+                    Some(frame) => self.nic.receive(&frame),
+                    None => break,
+                }
+            }
+        }
     }
 
     /// True once the guest PS/2 mouse is streaming and IRQ12 is enabled.
@@ -361,6 +393,10 @@ impl Machine {
     }
 
     fn io_in_inner(&mut self, port: u16, size: u8) -> u32 {
+        let nic_base = self.pci.nic_base;
+        if nic_base != 0 && port >= nic_base && port < nic_base.wrapping_add(0x20) {
+            return self.nic.read((port - nic_base) as u8, size);
+        }
         if self.io_trace && self.io_trace_count < 400 {
             let noisy = matches!(port, 0x3F8..=0x3FF | 0x1F0..=0x1F7 | 0xCF8..=0xCFF | 0x3F6);
             if !noisy {
@@ -437,6 +473,11 @@ impl Machine {
 
     fn io_out(&mut self, port: u16, size: u8, value: u32) {
         self.io_count += 1;
+        let nic_base = self.pci.nic_base;
+        if nic_base != 0 && port >= nic_base && port < nic_base.wrapping_add(0x20) {
+            self.nic.write((port - nic_base) as u8, size, value);
+            return;
+        }
         if std::env::var_os("FROYO_PCI_TRACE").is_some() && matches!(port, 0xCF8..=0xCFF) {
             let (rip, rsp) = self.vcpu.get_regs().map(|r| (r.rip, r.rsp)).unwrap_or((0, 0));
             let ram = self.ram();
@@ -504,7 +545,9 @@ impl Machine {
 
     /// Run the vCPU once and service the resulting exit.
     pub fn step(&mut self) -> Result<Step, Error> {
+        self.poll_network();
         self.sync_serial_irq();
+        self.deliver_irqs();
         let exit = self.vcpu.run()?;
         if self.io_trace {
             let (ip, csb) = match (self.vcpu.get_regs(), self.vcpu.get_sregs()) {

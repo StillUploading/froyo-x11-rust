@@ -12,6 +12,7 @@
 - ✅ Pointeur Android aligné sur le pointeur hôte (correction absolue depuis le centre du framebuffer, sans clamp des grands déplacements)
 - ✅ Fenêtre X11 démarrée maximisée (EWMH) et framebuffer 1024×768 mis à l'échelle de la zone cliente
 - ✅ Écran de verrouillage déverrouillé par glissement du cadenas vert vers le haut **ou** touche **Menu** → Launcher affiché
+- ✅ Réseau : NIC PCI RTL8029/NE2000 (`ne2k-pci`/`8390`) → `eth0`, backend `slirp4netns` sur socketpair `tapfd`, DHCP 10.0.2.15 / gw 10.0.2.2 / DNS 10.0.2.3, service `dhcpcd` + `net.dns1` auto, ping/DNS/HTTP TCP validés
 
 ## Fichiers concernés
 - `crates/froyo-boot/src/lib.rs` — `vid_mode=0x0318`, `DEFAULT_CMDLINE`
@@ -20,6 +21,9 @@
 - `crates/froyo-vmm/src/hdd.rs` — émulation IDE hard disk secondaire
 - `crates/froyo-vmm/src/lib.rs` — dispatch ports, initrd local `initrd.img`
 - `crates/froyo-vmm/src/i8042.rs` — contrôleur 8042, boucle AUX/IRQ12, paquets souris, touches
+- `crates/froyo-vmm/src/nic.rs` — NE2000/RTL8029 PCI (registres DP8390, DMA distant, ring RX/TX, IRQ11)
+- `crates/froyo-vmm/src/net.rs` — backend `slirp4netns` sur socketpair (frames Ethernet)
+- `crates/froyo-vmm/src/pci.rs` — fonction NIC 00:03.0 (10ec:8029)
 - `crates/froyo-x11/src/lib.rs` — fenêtre X11 maximisée, scaling du framebuffer, pointeur absolu, événements clavier, focus au clic
 - `crates/froyo/src/main.rs` — blit X11 throttlé ~30 fps, ticker SIGALRM, mapping X11→PS/2, suivi du pointeur invité, détection d'activité FB/UI prête
 - `scripts/make-initrd.sh`, `scripts/initrd-init` — initrd local rapide
@@ -32,3 +36,4 @@
 5. `./start.sh` construit `initrd.img` depuis l'ISO au premier lancement puis démarre Android
 6. Glisser le cadenas vert vers le haut (ou touche **Menu**) déverrouille vers le Launcher
 7. Le pointeur Android coïncide avec le pointeur X11 et la fenêtre est maximisée
+8. `eth0` obtient 10.0.2.15 par DHCP ; DNS et HTTP fonctionnent vers Internet

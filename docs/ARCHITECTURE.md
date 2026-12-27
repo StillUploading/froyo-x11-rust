@@ -233,6 +233,28 @@ drawn its UI; early packets would otherwise be consumed by the kernel before
 split into multiple 127-unit PS/2 packets without clamping so fast pointer
 movement stays synchronised.
 
+### 5.1 Network
+
+The guest kernel has all common Ethernet drivers as modules (`e1000`,
+`pcnet32`, `8139too`, `ne2k-pci`). The VMM exposes a **Realtek RTL8029 /
+NE2000-compatible PCI function** at `00:03.0` (`10ec:8029`, 32-byte PIO BAR0
+initially at `0xC100`, PIRQ C → IRQ11). `froyo-vmm/src/nic.rs` emulates the
+DP8390 register set (page 0/1/2, remote DMA read/write port at `+0x10`, reset
+port at `+0x1f` with ISR.RST, 16 KiB packet ring at pages `0x40..0x7f`, TX/RX
+and RDC/PTX/PRX interrupt bits). `ne2k-pci.ko` + `8390.ko` load at boot and
+bind `eth0`.
+
+The host side (`froyo-vmm/src/net.rs`) creates a `SOCK_DGRAM` Unix socketpair
+and spawns `slirp4netns --netns-type=tapfd 3` with one end inherited as fd 3.
+No root, TAP or bridge configuration is needed. Ethernet frames move between
+the NE2000 ring and `slirp4netns`, which provides the usual user-mode network
+`10.0.2.0/24`: DHCP `10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`, NAT to
+host TCP/UDP/ICMP. `scripts/initrd-init` loads `ne2k-pci` and appends an init.rc
+service to start Android's disabled `dhcpcd` plus a small script that copies
+`dhcp.eth0.dns1/2` into `net.dns1/2` (Froyo's resolver reads those properties).
+Verified from the guest: DHCP, ICMP to `1.1.1.1`, DNS resolution and HTTP/TCP
+via netcat.
+
 ---
 
 ## 6. Storage strategy
