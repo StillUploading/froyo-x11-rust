@@ -7,6 +7,8 @@ No QEMU. No CPU emulation (TCG). No Wine. No compatibility shims. Just a small,
 modular Virtual Machine Monitor (VMM) that talks to `/dev/kvm` directly and renders
 the guest framebuffer into an X11 window.
 
+> Version française : [README-fr.md](README-fr.md)
+
 > **Status:** Android 2.2 boots under native KVM to a live, interactive UI in
 > the maximized X11 window: the lock screen renders on the shared-memory
 > framebuffer, the guest pointer is aligned with the host pointer, and dragging

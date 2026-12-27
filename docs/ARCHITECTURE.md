@@ -304,27 +304,31 @@ bringing up the boot protocol and vesafb.
 | `froyo-kvm` | safe-ish wrapper over the raw KVM ABI: `Kvm`, `Vm`, `Vcpu`, `VcpuExit` | `libc`, `thiserror` |
 | `froyo-iso` | ISO 9660 + Rock Ridge reader; extract `/kernel`, `/initrd.img`, `/ramdisk.img`, `/system.sfs`; El Torito catalog | (std only, for now) |
 | `froyo-boot` | Linux x86 boot protocol 2.10: build the zero page / `boot_params`, load setup+kernel+initrd, lay out low memory, embed the mini VESA BIOS stub | `froyo-kvm` |
-| `froyo-vmm` | the machine: guest RAM map, device emulation (PIIX IDE+ATAPI, i8042, shared FB, 8250), the `KVM_RUN` dispatch loop | `froyo-kvm`, `froyo-iso`, `froyo-boot` |
-| `froyo-x11` | X11 window, shared-memory blit, mouse/input capture (libX11 FFI) | `libc` (+ `froyo-kvm` types) |
-| `froyo` | binary: CLI, wiring, `--selftest`, later `--iso …` | all of the above |
+| `froyo-vmm` | the machine: guest RAM map, device emulation (PIIX IDE+ATAPI, i8042, NE2000, shared FB, 8250), network backend, the `KVM_RUN` dispatch loop | `froyo-kvm`, `froyo-iso`, `froyo-boot`, `libc` |
+| `froyo-x11` | maximized X11 window, scaled framebuffer blit, absolute pointer/mouse/keyboard capture (libX11 FFI) | `libc` |
+| `froyo` | binary: CLI, wiring, X11 loop, key mapping, `--selftest`, `--boot`, optional `--network` / `--adb` via environment | all of the above |
 
 ---
 
-## 9. Risks & open questions
+## 9. Known limitations & notes
 
-- **Boot protocol details.** The exact zero-page location, initrd handoff fields,
-  and decompressor entry for protocol 2.10 must be confirmed by disassembling the
-  kernel's setup/decompressor (milestone M2). Fallback: drive the ISO's own
-  `isolinux.bin` via El Torito + a slightly larger BIOS stub.
-- **vesafb mode negotiation.** Whether the stub alone is enough, or the
-  `video=`/`video=-16` parameters need shaping (M4).
-- **Resolution/bpp.** Android's UI density (`DPI=240`) and gralloc expectations
-  may constrain the framebuffer geometry; we'll pick a mode vesafb and gralloc
-  agree on (likely 800×480 or 1024×768).
-- **ATAPI command subset.** `sr_mod`/ATAPI may issue a few commands we must
-  implement correctly (READ TOC especially) for the mount to succeed (M3).
-- **32-bit guest on 64-bit KVM.** Supported, but vCPU state (regs/sregs) uses the
-  32-bit-compatible subset; verified in M1 selftest.
+- **No persistent storage.** `/data`, `/cache` and `/sdcard` are tmpfs (RAM);
+  `/system` is the read-only `system.img` embedded in `initrd.img`. Everything
+  is wiped when the VM exits.
+- **Performance.** A single vCPU runs Android's software renderer; the X11 blit
+  and scaling share the VMM thread at ~30 fps. The optimisations identified are
+  MIT-SHM (`XShmPutImage`), dirty-rectangle blits, and decoupling input polling
+  from rendering.
+- **Network/ADB are opt-in.** They require `slirp4netns` on the host and are
+  enabled by `./start.sh --network` / `--adb`. `adbd` from Android 2.2 has no
+  RSA authentication, so the host forward is bound to `127.0.0.1` only.
+- **Old guest.** Android 2.2 / kernel 2.6.35 is unmaintained and has known
+  vulnerabilities; use the VM offline-by-default for experiments only.
+- **IDE hard disk path unused.** Secondary-channel IDE is emulated, but
+  `sd_mod` is not loaded/built-in and `/dev/sda` is not used (Android boots from
+  the CD-ROM/initrd).
+- **32-bit guest on 64-bit KVM.** Supported via the 32-bit-compatible
+  protected-mode subset of `sregs`; verified in M1 selftest and by the full boot.
 
 ---
 
@@ -337,4 +341,4 @@ bringing up the boot protocol and vesafb.
 | M3 | boot/disque | PIIX IDE + ATAPI CD-ROM, `/dev/sr0`, live system mounts |
 | M4 | framebuffer/X11 | mini VESA BIOS + shared FB + vesafb + X11 window shows Android |
 | M5 | entrée souris/clavier | i8042 PS/2 mouse + clavier, X11 input, déverrouillage Menu → Launcher |
-| M6 | intégration | polished end-to-end launcher, docs, cleanup |
+| M6 | intégration | end-to-end launcher, maximized X11 UI, optional NE2000/slirp4netns network + root ADB, screenshots & docs |
