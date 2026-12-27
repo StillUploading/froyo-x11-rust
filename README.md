@@ -17,6 +17,14 @@ the guest framebuffer into an X11 window.
 > root `adb shell` on `127.0.0.1:5555`. See the [roadmap](#roadmap) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Screenshots
+
+![Android 2.2 Froyo home screen in the X11 window](images/screen_shot_main.png)
+
+![Android 2.2 application drawer](images/screenshoot_app_menu.png)
+
+![Android 2.2 About phone screen](images/about.png)
+
 ---
 
 ## What is this?
