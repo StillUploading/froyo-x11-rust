@@ -190,27 +190,44 @@ Android-x86 kernel may already have hooks to simplify mode setup; milestone M4
 will confirm whether vesafb can be driven purely via the stub or needs the
 `video=` option massaged.
 
-**Host side (`froyo-x11`):** open an X11 window, `mmap` the same shared buffer,
-and on each vsync-ish tick copy/convert the guest LFB into the window
-(`XPutImage`, or `XShmPutImage` when the MIT-SHM extension is available). Mouse
-events from X11 are routed to the 8042 device (§5).
+**Final implementation:** the bootloader writes `vid_mode = 0x0318` into
+`boot_params.hdr` at `0x90000 + 0x1FA`; Linux setup selects VESA mode `0x118`
+(1024×768×32) and fills `screen_info` with `VIDEO_TYPE_VLFB`. Built-in
+`vesafb` attaches to the shared-memory LFB at `0x30000000` and provides
+`/dev/fb0`. The generated initrd (`scripts/make-initrd.sh`) combines the stock
+initrd with a fresh `system.img` and `scripts/initrd-init`, avoiding slow
+emulated-CD squashfs reads.
+
+**Host side (`froyo-x11`):** open an X11 window, poll the shared framebuffer
+and blit it with `XPutImage` at ~30 fps. A 33 ms `SIGALRM` interrupts blocking
+`KVM_RUN`; each `VcpuExit::Interrupted` returns to the render/input loop.
+`froyo-x11` reads X11 key and mouse state, injects keys/relative mouse
+packets into the i8042, and focuses the window on click (§5).
 
 ---
 
 ## 5. Input strategy
 
 The guest has `SERIO_I8042=y`, `INPUT_MOUSE=y`, `INPUT_EVDEV=y`. Android 2.2's
-`EventHub` reads `/dev/input/event*`. So:
+`EventHub` reads `/dev/input/event*`. The implemented stack:
 
-- emulate the **Intel 8042** (ports `0x60`/`0x64`): accept PS/2 mouse packet
-  bytes, raise IRQ12/IRQ1 through the in-kernel PIC;
-- translate X11 motion/button events (from `froyo-x11`) into PS/2 mouse packets
-  (with sign extension / overflow handling);
-- the guest's `papport`/`serio` → `input` → `evdev` path produces the events
-  Android expects. **No guest modification.**
+- emulate the **Intel 8042** (ports `0x60`/`0x64`), including the `0xD3` AUX
+  loopback path, AUX/IRQ12 gating and per-byte IRQ re-arming. The kernel
+  `psmouse` driver probes successfully, binds `serio1`, and creates
+  `/dev/input/event0`.
+- X11 mouse motion/buttons become PS/2 3-byte relative packets (button bits
+  and signed 8-bit deltas with splitting/overflow). X11 keys become PS/2
+  scancode-set-1 make/break sequences (the guest i8042 runs translated);
+  **Menu** (`E0 5D`) unlocks Froyo's lock screen.
+- the guest's `serio` → `input` → `evdev` path produces the events Android
+  expects. **No guest modification.**
 
-A PS/2 keyboard is optional (not required by the spec) but cheap to add later
-for debugging (e.g. dropping to a console).
+Froyo 2.2 predates touchscreen-style mouse pointer injection: `KeyInputQueue`
+classifies a relative mouse (`BTN_MOUSE` + `REL_X/REL_Y`) as a **trackball**,
+which drives D-pad focus/center-click rather than touch gestures. The lock
+screen's sliding unlock widget is touch-only, so the supported interaction is
+to click the window for keyboard focus and press **Menu** to reach the
+Launcher; mouse movement/click then acts as trackball navigation.
 
 ---
 
@@ -279,5 +296,5 @@ bringing up the boot protocol and vesafb.
 | M2 | boot | `froyo-iso` reader + `froyo-boot` protocol 2.10 + kernel reaches userspace |
 | M3 | boot/disque | PIIX IDE + ATAPI CD-ROM, `/dev/sr0`, live system mounts |
 | M4 | framebuffer/X11 | mini VESA BIOS + shared FB + vesafb + X11 window shows Android |
-| M5 | entrée souris | i8042 PS/2 mouse + X11 input → touch/click works |
+| M5 | entrée souris/clavier | i8042 PS/2 mouse + clavier, X11 input, déverrouillage Menu → Launcher |
 | M6 | intégration | polished end-to-end launcher, docs, cleanup |

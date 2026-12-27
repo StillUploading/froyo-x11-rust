@@ -5,10 +5,10 @@
 //! EventHub. We implement the 8042 command set needed for reset/probe plus a
 //! streaming PS/2 mouse (3-byte packets) that the X11 surface feeds.
 //!
-//! Interrupts: mouse bytes raise IRQ12 once the guest has talked to the mouse
-//! through the `0xD4` prefix (i.e. after the kernel owns the IDT). Keyboard
-//! bytes are queued but do not raise IRQ1 (the pointer is what Android needs,
-//! and early boot BIOS calls must not take real-mode IRQs).
+//! Interrupts: mouse bytes raise IRQ12 once the kernel has addressed the AUX
+//! port (`0xD3` loopback/`0xD4`), and keyboard bytes raise IRQ1 once the kernel
+//! owns the controller. Early boot firmware commands never pulse a real-mode
+//! IRQ.
 
 use std::collections::VecDeque;
 
@@ -41,6 +41,8 @@ pub struct I8042 {
     last_cmd: u8,
     /// `0xD4` was the last `0x64` command: next `0x60` write goes to the mouse.
     mouse_write_pending: bool,
+    /// `0xD3` was issued: next `0x60` byte is looped back as AUX output.
+    aux_loop_pending: bool,
     /// `0xD2` was the last `0x64` command: next `0x60` write is injected as
     /// keyboard output (BIOS style).
     kbd_inject_pending: bool,
@@ -54,6 +56,8 @@ pub struct I8042 {
     pub mouse_streaming: bool,
     /// Mouse has been addressed by the kernel, so IRQ12 is safe to raise.
     mouse_irq_allowed: bool,
+    /// Kernel has self-tested the 8042, so keyboard IRQ1 is safe to raise.
+    kbd_irq_allowed: bool,
     /// Pending mouse motion not yet sent as a packet (queued packets).
     mouse_queue: VecDeque<[u8; 3]>,
     /// Remaining bytes of the packet currently being emitted.
@@ -74,12 +78,14 @@ impl I8042 {
             out: VecDeque::new(),
             last_cmd: 0,
             mouse_write_pending: false,
+            aux_loop_pending: false,
             kbd_inject_pending: false,
             expect_config: false,
             kbd_arg: false,
             mouse_arg: false,
             mouse_streaming: false,
             mouse_irq_allowed: false,
+            kbd_irq_allowed: false,
             mouse_queue: VecDeque::new(),
             packet_pos: 0,
             packet: [0; 3],
@@ -89,13 +95,28 @@ impl I8042 {
     }
 
     fn enqueue(&mut self, data: u8, aux: bool) {
-        self.out.push_back(OutByte { data, aux });
+        if aux {
+            // The guest routes bytes by the AUXDATA status bit of the byte at
+            // the head of the queue. Keep queued AUX replies (including
+            // loopback) ahead of any stale keyboard replies so IRQ12 always
+            // sees AUXDATA set, while preserving order among AUX bytes.
+            let pos = self.out.iter().position(|b| !b.aux).unwrap_or(self.out.len());
+            self.out.insert(pos, OutByte { data, aux: true });
+        } else {
+            self.out.push_back(OutByte { data, aux: false });
+        }
         if aux {
             if self.mouse_irq_allowed {
                 self.irq = Some(IRQ_MOUSE);
             }
+        } else {
+            // Keyboard replies raise IRQ1 only when no AUX bytes are ahead and
+            // the kernel owns the controller. Otherwise the guest would read
+            // AUX data on IRQ1 with the wrong status routing.
+            if self.kbd_irq_allowed && !self.out.iter().any(|b| b.aux) {
+                self.irq = Some(IRQ_KBD);
+            }
         }
-        // Keyboard data is left for polling (see module docs).
     }
 
     fn status(&self) -> u8 {
@@ -115,13 +136,20 @@ impl I8042 {
     /// Read port `0x60` (output buffer) or `0x64` (status, 1 byte).
     pub fn read(&mut self, port: u16) -> u8 {
         if port == 0x64 {
-            return self.status();
+            let st = self.status();
+            if self.trace && (st & 0x01) != 0 {
+                eprintln!("[i8042] status -> {st:#x} out={}", self.out.len());
+            }
+            return st;
         }
         self.last_cmd = 0;
         if self.out.is_empty() {
             return 0;
         }
         let b = self.out.pop_front().unwrap();
+        if self.trace {
+            eprintln!("[i8042] in 0x60 -> {:#x} (aux={})", b.data, b.aux);
+        }
         // When the last byte of the current mouse packet has been read, send
         // the next queued packet.
         if b.aux && self.packet_pos > 0 {
@@ -129,6 +157,18 @@ impl I8042 {
         }
         if b.aux && self.packet_pos == 0 && !self.out.iter().any(|x| x.aux) {
             self.send_next_mouse_packet();
+        }
+        // The guest's i8042 IRQ handler reads one byte per interrupt. If the
+        // device left more bytes (multi-byte replies, next mouse packet),
+        // request another edge for the next byte.
+        if let Some(next) = self.out.front() {
+            if next.aux {
+                if self.mouse_irq_allowed {
+                    self.irq = Some(IRQ_MOUSE);
+                }
+            } else if self.kbd_irq_allowed {
+                self.irq = Some(IRQ_KBD);
+            }
         }
         b.data
     }
@@ -159,11 +199,23 @@ impl I8042 {
                 self.expect_config = true;
             }
             0xAA => {
-                // Controller self-test passed.
+                // Controller self-test passed. This happens during kernel
+                // i8042 probe (IDT installed), so keyboard IRQs are safe now.
+                self.kbd_irq_allowed = true;
                 self.enqueue(0x55, false);
             }
             0xAB => {
                 // Keyboard interface test passed.
+                self.enqueue(0x00, false);
+            }
+            0xA7 => {
+                self.config |= 0x20; // disable auxiliary (mouse) interface
+            }
+            0xA8 => {
+                self.config &= !0x20; // enable auxiliary (mouse) interface
+            }
+            0xA9 => {
+                // Auxiliary interface test passed.
                 self.enqueue(0x00, false);
             }
             0xAD => {
@@ -188,19 +240,24 @@ impl I8042 {
                 self.kbd_inject_pending = true;
             }
             0xD3 => {
+                // AUX loopback: next data byte comes back with AUXDATA set.
+                self.aux_loop_pending = true;
                 self.mouse_write_pending = false;
                 self.expect_config = false;
             }
             0xD4 => {
                 self.mouse_write_pending = true;
                 self.mouse_irq_allowed = true;
+                // Kernel is probing the AUX port, so IRQ1 is safe for KBD too.
+                self.kbd_irq_allowed = true;
                 self.last_cmd = 0;
             }
-            0xA7 | 0xA8 | 0xA9 | 0xE0 | 0xF0 | 0xF1 | 0xFE | 0xFF => {
+            0xE0 | 0xF0 | 0xF1 | 0xFE | 0xFF => {
                 // Mostly no-ops we can ignore.
                 if cmd == 0xFF {
                     self.kbd_arg = false;
                     self.mouse_write_pending = false;
+                    self.aux_loop_pending = false;
                     self.expect_config = false;
                 }
             }
@@ -217,6 +274,14 @@ impl I8042 {
         if self.kbd_inject_pending {
             self.kbd_inject_pending = false;
             self.enqueue(value, false);
+            return;
+        }
+        if self.aux_loop_pending {
+            self.aux_loop_pending = false;
+            // The kernel uses loopback during AUX discovery and then waits
+            // for IRQ12 to confirm delivery. From here AUX bytes may pulse it.
+            self.mouse_irq_allowed = true;
+            self.enqueue(value, true);
             return;
         }
         if self.mouse_write_pending {
@@ -257,11 +322,7 @@ impl I8042 {
     fn mouse_command(&mut self, cmd: u8) {
         if self.mouse_arg {
             self.mouse_arg = false;
-            if self.mouse_irq_allowed {
-                self.enqueue(0xFA, true);
-            } else {
-                self.out.push_back(OutByte { data: 0xFA, aux: true });
-            }
+            self.enqueue(0xFA, true);
             return;
         }
         let reply = |me: &mut Self, b: u8| {
@@ -319,12 +380,22 @@ impl I8042 {
         }
     }
 
+    /// Queue keyboard scancode bytes (make or break) for the guest.
+    pub fn push_key(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.enqueue(b, false);
+        }
+    }
+
     /// Queue a relative mouse movement/buttons as a PS/2 packet.
     ///
     /// `dx` is positive to the right, `dy` positive upward (as X11 reports);
     /// PS/2 uses positive Y = up, so no sign flip here. Values are clamped to
     /// the 8-bit two's-complement range supported by the protocol.
     pub fn push_mouse(&mut self, dx: i32, dy: i32, buttons: u8, wheel: i32) {
+        if self.trace {
+            eprintln!("[i8042] push dx={dx} dy={dy} buttons={buttons} streaming={}", self.mouse_streaming);
+        }
         if !self.mouse_streaming {
             return;
         }
@@ -382,6 +453,9 @@ impl I8042 {
     fn send_next_mouse_packet(&mut self) {
         // Do not flood the output buffer: only start a packet when idle.
         if self.packet_pos != 0 || self.out.iter().any(|b| b.aux) {
+            if self.trace {
+                eprintln!("[i8042] mouse packet delayed pos={} out_aux={}", self.packet_pos, self.out.iter().filter(|b| b.aux).count());
+            }
             return;
         }
         let Some(p) = self.mouse_queue.pop_front() else {
@@ -389,11 +463,11 @@ impl I8042 {
         };
         self.packet = p;
         self.packet_pos = 0;
-        for &b in &p {
-            self.out.push_back(OutByte { data: b, aux: true });
+        for b in p {
+            self.enqueue(b, true);
         }
-        if self.mouse_irq_allowed {
-            self.irq = Some(IRQ_MOUSE);
+        if self.trace {
+            eprintln!("[i8042] sent mouse packet {:02x?} irq_allowed={}", p, self.mouse_irq_allowed);
         }
     }
 

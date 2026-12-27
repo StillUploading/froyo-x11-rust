@@ -1,3 +1,7 @@
 logo.png
 target/
 /tmp/opencode/
+/initrd.img
+/android-x86-*.iso
+*.sqlite
+crates/froyo-boot/bios/vendor.o

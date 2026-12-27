@@ -29,6 +29,17 @@ if [ ! -f "$ISO" ]; then
     exit 1
 fi
 
+# The ISO's stock initrd streams system.sfs from the emulated CD-ROM, which is
+# very slow under PIO emulation. Build/use a local initrd that embeds the
+# extracted system.img (generated from the user's own ISO; not in git).
+if [ -z "${FROYO_INITRD:-}" ]; then
+    if [ ! -f initrd.img ]; then
+        echo "[start] building initrd.img from $ISO ..."
+        scripts/make-initrd.sh initrd.img
+    fi
+    export FROYO_INITRD="$PWD/initrd.img"
+fi
+
 case "${1:-}" in
     --boot)
         echo "[start] console mode (--boot)"

@@ -77,7 +77,7 @@ impl Hdd {
         Ok(Self::with_sectors(image, sectors))
     }
 
-    fn with_sectors(mut image: Vec<u8>, sectors: u64) -> Self {
+    fn with_sectors(image: Vec<u8>, sectors: u64) -> Self {
         // ATA device signature after reset (error=0x01, sector_count=0x01,
         // lba_low=0x01, lba_mid=0x00, lba_high=0x00).
         let trace = std::env::var_os(TRACE_ENV).is_some();
@@ -127,12 +127,8 @@ impl Hdd {
 
     /// Complete a command with data: clear BSY, set READY+DRQ, IRQ.
     fn good_data(&mut self, data: Vec<u8>) {
-        let n = data.len().min(0xFFFE);
-        self.data = data[..n].to_vec();
+        self.data = data;
         self.status = ST_READY | ST_DRQ;
-        self.sector_count = 0x02; // interrupt reason: data-in
-        self.lba_low = (n & 0xFF) as u8;
-        self.lba_mid = ((n >> 8) & 0xFF) as u8;
         self.pos = 0;
         self.busy = false;
         self.raise_irq();
@@ -146,31 +142,34 @@ impl Hdd {
         self.raise_irq();
     }
 
-    /// Read a byte from the secondary command block register `reg`.
-    pub(crate) fn read_cmd(&mut self, reg: u16) -> u8 {
+    /// Read `size` bytes (1/2/4) from the secondary command block register
+    /// `reg`.  The data register streams 16-bit words (low byte first), so
+    /// honour the access width like a real ATA PIO register.
+    pub(crate) fn read_cmd(&mut self, reg: u16, size: u8) -> u32 {
         let val = match reg {
             0 => {
-                // Data register: 16-bit words, low byte first.
-                if self.pos + 1 > self.data.len() {
-                    return 0;
+                let n = size.max(1) as usize;
+                let mut out = 0u32;
+                for i in 0..n {
+                    let b = self.data.get(self.pos + i).copied().unwrap_or(0);
+                    out |= (b as u32) << (8 * i);
                 }
-                let b = self.data[self.pos];
-                self.pos += 1;
+                self.pos += n;
                 if self.pos >= self.data.len() {
+                    // All data delivered: clear DRQ and raise completion IRQ.
                     self.status = ST_READY;
-                    self.sector_count = 0x01;
                     self.data.clear();
                     self.pos = 0;
                     self.raise_irq();
                 }
-                b
+                out
             }
             1 => 0, // error
-            2 => self.sector_count,
-            3 => self.lba_low,
-            4 => self.lba_mid,
-            5 => self.lba_high,
-            6 => self.dev_head,
+            2 => self.sector_count as u32,
+            3 => self.lba_low as u32,
+            4 => self.lba_mid as u32,
+            5 => self.lba_high as u32,
+            6 => self.dev_head as u32,
             7 => {
                 // Status register: reading it clears BSY if we were in busy phase.
                 let s = self.status;
@@ -183,25 +182,27 @@ impl Hdd {
                         self.status = ST_READY;
                     }
                 }
-                s
+                s as u32
             }
             _ => 0xFF,
         };
         if self.trace && reg != 7 {
             eprintln!(
-                "[hdd] in reg={reg} val={val:#x} status={:#x}",
+                "[hdd] in{size} reg={reg} val={val:#x} status={:#x}",
                 self.status
             );
         }
         val
     }
 
-    /// Write to the secondary command block register `reg`.
-    pub(crate) fn write_cmd(&mut self, reg: u16, value: u8) {
+    /// Write `size` bytes to the secondary command block register `reg`.
+    pub(crate) fn write_cmd(&mut self, reg: u16, size: u8, value: u32) {
+        let value = value as u8;
         if self.trace {
-            eprintln!("[hdd] out reg={reg} val={value:#x}");
+            eprintln!("[hdd] out{size} reg={reg} val={value:#x}");
         }
         match reg {
+            0 => { /* data-out not implemented (read-only disk) */ }
             1 => { /* features */ }
             2 => self.sector_count = value,
             3 => self.lba_low = value,
@@ -258,28 +259,63 @@ impl Hdd {
     }
 
     fn write_command(&mut self, cmd: u8) {
-        if self.trace {
-            eprintln!("[hdd] command={cmd:#x}");
-        }
         match cmd {
-            0xEC => {
+             0xEC => {
                 // IDENTIFY DEVICE: return 512 bytes of identify data.
                 self.set_busy();
                 let mut ident = vec![0u8; 512];
+                let put = |ident: &mut Vec<u8>, word: usize, v: u16| {
+                    ident[word * 2..word * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                };
                 // Word 0: general configuration (ATA device, not removable)
-                ident[0..2].copy_from_slice(&0x0040u16.to_le_bytes());
-                // Words 1-9: serial number
+                put(&mut ident, 0, 0x0040);
+                // Words 1-9: serial number (ASCII, byte-swapped words)
+                let serial = b"FROYO-HDD-0001  ";
+                for (i, w) in serial.chunks(2).enumerate() {
+                    ident[2 + i * 2] = w[1];
+                    ident[3 + i * 2] = w[0];
+                }
+                // Words 23-26: firmware revision
+                let fw = b"1.0     ";
+                for (i, w) in fw.chunks(2).enumerate() {
+                    ident[46 + i * 2] = w[1];
+                    ident[47 + i * 2] = w[0];
+                }
+                // Words 27-46: model number
+                let model = b"FROYO EMULATED HDD      ";
+                for (i, w) in model.chunks(2).enumerate() {
+                    ident[54 + i * 2] = w[1];
+                    ident[55 + i * 2] = w[0];
+                }
+                // Word 47: max sectors per READ/WRITE MULTIPLE
+                put(&mut ident, 47, 0x8000);
                 // Word 49: capabilities (LBA, IORDY)
-                ident[98..100].copy_from_slice(&0x0300u16.to_le_bytes());
-                // Words 54-58: current geometry
-                ident[108..110].copy_from_slice(&16384u16.to_le_bytes());
-                ident[110..112].copy_from_slice(&16u16.to_le_bytes());
-                ident[112..114].copy_from_slice(&63u16.to_le_bytes());
-                // Words 60-61: total user addressable sectors (LBA)
-                let total = self.sectors as u32;
-                ident[120..124].copy_from_slice(&total.to_le_bytes());
-                // Word 83: multiple sector setting
-                ident[166..168].copy_from_slice(&0x0400u16.to_le_bytes());
+                put(&mut ident, 49, 0x0300);
+                // Word 53: words 54-58, 64-70, 88 are valid
+                put(&mut ident, 53, 0x0001);
+                // Words 54-58: current CHS geometry
+                put(&mut ident, 54, 16383);
+                put(&mut ident, 55, 16);
+                put(&mut ident, 56, 63);
+                let chs = self.sectors.min(16383 * 16 * 63) as u32;
+                put(&mut ident, 57, (chs & 0xFFFF) as u16);
+                put(&mut ident, 58, (chs >> 16) as u16);
+                // Word 59: multiple sector setting
+                put(&mut ident, 59, 0x0101);
+                // Words 60-61: total user addressable sectors (LBA28)
+                let total = self.sectors.min(0x0FFF_FFFF) as u32;
+                put(&mut ident, 60, (total & 0xFFFF) as u16);
+                put(&mut ident, 61, (total >> 16) as u16);
+                // Word 64: PIO modes supported (PIO 3/4)
+                put(&mut ident, 64, 0x0003);
+                // Word 80: major version (ATA-4)
+                put(&mut ident, 80, 0x0020);
+                // Word 82: command set supported (NOP? LBA is word 49)
+                put(&mut ident, 82, 0x0000);
+                // Word 87: command set enabled
+                put(&mut ident, 87, 0x0000);
+                // Word 88: UDMA modes (none)
+                put(&mut ident, 88, 0x0000);
                 self.good_data(ident);
             }
             0x20 => {
@@ -354,15 +390,13 @@ mod tests {
         let image: Vec<u8> = (0..4096).map(|i| (i & 0xFF) as u8).collect();
         let mut hdd = Hdd::with_sectors(image.clone(), image.len() as u64 / SEC_SIZE);
 
-        // IDENTIFY DEVICE
+        // IDENTIFY DEVICE (completes immediately with DRQ)
         hdd.write_command(0xEC);
-        assert_eq!(hdd.status & ST_BSY, ST_BSY);
-        // Simulate status poll: clear BSY
-        hdd.status = ST_READY | ST_DRQ;
         assert_eq!(hdd.status & ST_DRQ, ST_DRQ);
         let mut ident = Vec::new();
         while hdd.status & ST_DRQ != 0 {
-            ident.push(hdd.read_cmd(0));
+            let w = hdd.read_cmd(0, 2);
+            ident.extend_from_slice(&(w as u16).to_le_bytes());
         }
         assert_eq!(ident.len(), 512);
         assert_eq!(u16::from_le_bytes([ident[0], ident[1]]), 0x0040);
@@ -373,11 +407,11 @@ mod tests {
         hdd.lba_mid = 0;
         hdd.lba_high = 0;
         hdd.write_command(0x20);
-        assert_eq!(hdd.status & ST_BSY, ST_BSY);
-        hdd.status = ST_READY | ST_DRQ;
+        assert_eq!(hdd.status & ST_DRQ, ST_DRQ);
         let mut data = Vec::new();
         while hdd.status & ST_DRQ != 0 {
-            data.push(hdd.read_cmd(0));
+            let w = hdd.read_cmd(0, 2);
+            data.extend_from_slice(&(w as u16).to_le_bytes());
         }
         assert_eq!(data.len(), 512);
         assert_eq!(data, image[..512]);

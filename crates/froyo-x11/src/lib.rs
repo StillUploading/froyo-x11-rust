@@ -27,10 +27,37 @@ const POINTER_MOTION_MASK: c_long = 1 << 6;
 const ENTER_WINDOW_MASK: c_long = 1 << 4;
 const LEAVE_WINDOW_MASK: c_long = 1 << 5;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+const KEY_PRESS_MASK: c_long = 1 << 0;
+const KEY_RELEASE_MASK: c_long = 1 << 1;
+const KEY_PRESS: c_int = 2;
+const KEY_RELEASE: c_int = 3;
+const BUTTON_PRESS: c_int = 4;
 
 const BUTTON1_MASK: c_uint = 1 << 8; // left
 const BUTTON2_MASK: c_uint = 1 << 9; // middle
 const BUTTON3_MASK: c_uint = 1 << 10; // right
+
+/// X11 `XKeyEvent` layout (64-bit Linux, `c_ulong` = 8 bytes).
+#[repr(C)]
+struct XKeyEvent {
+    _type: c_int,
+    _pad: c_int,
+    _serial: c_ulong,
+    _send_event: c_int,
+    _pad2: c_int,
+    _display: *mut libc::c_void,
+    _window: c_ulong,
+    _root: c_ulong,
+    _subwindow: c_ulong,
+    _time: c_ulong,
+    _x: c_int,
+    _y: c_int,
+    _x_root: c_int,
+    _y_root: c_int,
+    _state: c_uint,
+    keycode: c_uint,
+    _same_screen: c_int,
+}
 
 #[link(name = "X11")]
 extern "C" {
@@ -108,6 +135,13 @@ extern "C" {
         protocols: *mut c_ulong,
         count: c_int,
     );
+    fn XLookupKeysym(key_event: *mut XKeyEvent, index: c_int) -> c_ulong;
+    fn XSetInputFocus(
+        display: *mut libc::c_void,
+        w: c_ulong,
+        revert_to: c_int,
+        time: c_ulong,
+    );
 }
 
 /// One relative mouse movement to inject into the guest PS/2 controller.
@@ -119,6 +153,13 @@ pub struct MouseEvent {
     pub dy: i32,
     pub buttons: u8, // bit 0 = left, bit 1 = middle, bit 2 = right
     pub _wheel: i32,
+}
+
+/// One key press/release from the X11 window, as an X11 KeySym.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyEvent {
+    pub pressed: bool,
+    pub keysym: c_ulong,
 }
 
 pub struct X11 {
@@ -136,6 +177,7 @@ pub struct X11 {
     buttons: u8,
     wm_delete_window: c_ulong,
     closed: bool,
+    keys: Vec<KeyEvent>,
 }
 
 impl X11 {
@@ -166,7 +208,9 @@ impl X11 {
                     | POINTER_MOTION_MASK
                     | ENTER_WINDOW_MASK
                     | LEAVE_WINDOW_MASK
-                    | STRUCTURE_NOTIFY_MASK,
+                    | STRUCTURE_NOTIFY_MASK
+                    | KEY_PRESS_MASK
+                    | KEY_RELEASE_MASK,
             );
 
             let atom = XInternAtom(
@@ -213,6 +257,7 @@ impl X11 {
                 buttons: 0,
                 wm_delete_window: atom,
                 closed: false,
+                keys: Vec::new(),
             })
         }
     }
@@ -251,13 +296,25 @@ impl X11 {
     pub fn poll_mouse(&mut self) -> Option<MouseEvent> {
         unsafe {
             while XPending(self.display) > 0 {
-                let mut ev = [0u8; 24];
+                // XEvent is a 24-long union (192 bytes on 64-bit).
+                let mut ev = [0u64; 24];
                 XNextEvent(self.display, ev.as_mut_ptr() as *mut libc::c_void);
-                let _evtype = ev[0] as c_int;
+                let evtype = ev[0] as c_int;
                 // A ClientMessage (e.g. WM_DELETE_WINDOW) means the user wants
                 // to close the window.
-                if _evtype == 33 {
+                if evtype == 33 {
                     self.closed = true;
+                } else if evtype == BUTTON_PRESS {
+                    // Clicking the guest surface focuses the window so keyboard
+                    // input works even with a click-to-type window manager.
+                    XSetInputFocus(self.display, self.window, 2, 0);
+                } else if evtype == KEY_PRESS || evtype == KEY_RELEASE {
+                    let key = ev.as_mut_ptr() as *mut XKeyEvent;
+                    let keysym = XLookupKeysym(key, 0);
+                    self.keys.push(KeyEvent {
+                        pressed: evtype == KEY_PRESS,
+                        keysym: keysym as c_ulong,
+                    });
                 }
             }
 
@@ -312,6 +369,11 @@ impl X11 {
                 _wheel: 0,
             })
         }
+    }
+
+    /// Drain key events collected by `poll_mouse`.
+    pub fn take_keys(&mut self) -> Vec<KeyEvent> {
+        std::mem::take(&mut self.keys)
     }
 
     pub fn closed(&self) -> bool {

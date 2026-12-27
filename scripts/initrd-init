@@ -1,0 +1,58 @@
+#!/bin/busybox sh
+PATH=/sbin:/bin:/system/bin:/system/xbin; export PATH
+
+if test x"$HAS_CTTY" != x"Yes"; then
+    busybox mount -t proc proc /proc
+    busybox mount -t sysfs sys /sys
+    busybox --install -s
+    mknod /dev/tty c 5 0 2>/dev/null
+    mdev -s
+    exec env HAS_CTTY=Yes setsid cttyhack /bin/sh "$0" "$@"
+fi
+
+exec 1>> /dev/ttyS0
+exec 2>> /dev/ttyS0
+
+echo "=== froyo M6: booting Android-x86 2.2 ==="
+echo 16 > /sys/block/sr0/queue/max_sectors_kb 2>/dev/null
+
+for device in /dev/sr* /dev/sd[a-z]*; do
+    [ -e "$device" ] || continue
+    mount -o ro "$device" /mnt 2>&1 || continue
+    RD=$(find /mnt -name "ramdisk.img" 2>/dev/null | head -1)
+    [ -n "$RD" ] && break
+    umount /mnt 2>/dev/null
+done
+
+mount -t tmpfs -o size=64M tmpfs /android || echo "tmpfs failed"
+cd /android
+
+cp "$RD" /android/ramdisk.img 2>/dev/null
+zcat /android/ramdisk.img | cpio -id > /dev/null 2>&1
+mkdir -p /android/data /android/cache /android/mnt/sdcard
+chmod 777 /android/data /android/cache /android/mnt/sdcard
+mount -t tmpfs -o size=256M tmpfs /android/data
+mount -t tmpfs -o size=64M tmpfs /android/cache
+mount -t tmpfs -o size=32M tmpfs /android/mnt/sdcard
+
+mkdir -p /android/system
+mount -o loop /system.img /android/system 2>&1
+
+mount -t proc proc /android/proc 2>&1
+mount -t sysfs sys /android/sys 2>&1
+
+mkdir -p /android/dev
+
+# Quiet the emulated serial console; framebuffer console stays usable.
+echo 0 0 0 0 > /proc/sys/kernel/printk 2>/dev/null
+
+# Make /lib/modules resolve to the Android system modules (like the stock initrd).
+ln -sfn android/system /system
+ln -sfn ../system/lib/modules /lib
+
+# Sound card for mediaserver/AudioFlinger (snd-dummy).
+modprobe snd-dummy 2>&1
+
+echo "=== switch_root /android /init ==="
+exec switch_root /android /init
+while :; do sleep 5; done

@@ -7,11 +7,11 @@ No QEMU. No CPU emulation (TCG). No Wine. No compatibility shims. Just a small,
 modular Virtual Machine Monitor (VMM) that talks to `/dev/kvm` directly and renders
 the guest framebuffer into an X11 window.
 
-> **Status:** kernel boots to userspace under native KVM (serial console on
-> `ttyS0`, `sr0` CD-ROM attached via emulated PIIX IDE controller). X11 window
-> renders the shared-memory guest framebuffer, but **Android UI does not yet
-> display** (M6 blocked — see Roadmap below). See the [roadmap](#roadmap) and
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical design.
+> **Status:** Android 2.2 boots under native KVM to a live, interactive UI in
+> the X11 window: the lock screen renders on the shared-memory framebuffer and
+> the **Menu** key unlocks it to the Launcher. X11 mouse motion/buttons and
+> keyboard keys are injected through the emulated PS/2 controller. See the
+> [roadmap](#roadmap) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -65,9 +65,11 @@ framebuffer).
 3. **Storage** — we emulate a minimal **Intel PIIX IDE controller** with an
    **ATAPI CD-ROM** that serves the ISO contents, so the guest's init script
    finds `/dev/sr0` and boots the live system **without modification**.
-4. **Input** — we emulate the **Intel 8042** (PS/2) controller and feed X11 mouse
-   events into it; the guest's `i8042`/`evdev` stack turns them into
-   `/dev/input/event*`, which Android 2.2's `EventHub` consumes.
+4. **Input** — we emulate the **Intel 8042** (PS/2) controller and feed X11
+   keyboard and mouse events into it; the guest's `i8042`/`serio`/`evdev` stack
+   turns them into `/dev/input/event*`, which Android 2.2's `EventHub` consumes.
+   Froyo classifies the relative PS/2 mouse as a trackball (D-pad navigation and
+   center click); the **Menu** key is handled by the lock screen to unlock.
 
 ## Key facts about the guest (verified from the ISO)
 
@@ -117,18 +119,29 @@ cargo build --release --offline
 # Boot the ISO (expects android-x86-2.2-generic.iso in the working directory)
 ./target/release/froyo
 ./target/release/froyo --boot /path/to/android-x86-2.2-generic.iso
+
+# Convenience launcher: builds initrd.img from the ISO on first run, then boots
+./start.sh
 ```
+
+`scripts/make-initrd.sh` builds a local `initrd.img` from the ISO (extracting
+the stock initrd, `system.img` from `system.sfs`, and `scripts/initrd-init`).
+This avoids streaming squashfs files over the emulated PIO CD-ROM during
+Android startup. The generated image is ignored by git; only run it with an
+ISO you legally obtained. Requires `isoinfo`, `cpio`, `gzip`, `unsquashfs`.
 
 The guest console is mirrored to the host's **stdout** (the kernel cmdline
-selects `console=ttyS0,115200`). A working boot currently ends with the kernel
-reaching userspace and the emulated CD-ROM (`sr0`) attached:
+selects `console=ttyS0,115200`). A working windowed boot reaches userspace,
+switches root into Android, and reports framebuffer activity:
 
 ```
-ata_piix 0000:00:01.1: version 2.13
-ata1: PATA max MWDMA2 cmd 0x1f0 ctl 0x3f6 bmdma 0xc000 irq 14
-ata1.00: ATAPI: FROYO CD-ROM, 1.0
-sr0: scsi3-mmc drive: 0x/0x caddy
+=== switch_root /android /init ===
+[fb] ACTIVITY detected after ... exits — guest drawing to LFB
 ```
+
+Click the window to give it keyboard focus. Press **Menu** on the lock screen
+to unlock to the Launcher. Froyo treats the PS/2 mouse as a trackball, so it
+navigates with D-pad focus/center-click rather than touch gestures.
 
 ### Environment variables (debugging)
 
@@ -139,6 +152,7 @@ sr0: scsi3-mmc drive: 0x/0x caddy
 | `FROYO_WATCHDOG_SECS=<n>` | After *n* seconds, dump the guest VGA text buffer to stderr (useful while there is no display yet) |
 | `FROYO_PCI_TRACE=1` | Trace PCI config accesses (port, register, value, guest RIP) |
 | `FROYO_IDE_TRACE=1` | Trace IDE register accesses |
+| `FROYO_I8042_TRACE=1` | Trace PS/2 controller commands, AUX loopback, IRQ and mouse packets |
 | `FROYO_SERIAL_TRACE=1` | Trace UART register writes |
 
 ## Project layout
@@ -166,18 +180,25 @@ docs/
       guest's `ata_piix`/`sr0` stack working unmodified
 - [x] **M4 — Framebuffer + X11** (mini VESA BIOS `int 10h`, shared-memory LFB,
       vesafb `/dev/fb0`, X11 window blitting guest pixels)
-- [ ] **M5 — Input** (i8042 AUX/mouse → evdev → EventHub; AUX port support is
-      implemented but temporarily reverted because it broke kernel boot)
-- [ ] **M6 — End-to-end integration** (Android `/init` → `switch_root`, UI in a
-      window, mouse interaction) — **blocked**:
-      - `switch_root /android /init` works: Android `init` starts in userspace,
-        all `/system/bin/*` services are found, no soft lockup.
-      - **No framebuffer activity**: vesafb does not bind to the shared-memory
-        LFB at `0x30000000`, SurfaceFlinger never draws, X11 window stays black.
-      - Likely fix: force a VESA video mode via cmdline (`vga=791` = mode 0x1FF
-        matching the mini BIOS synthetic mode) so vesafb binds to the LFB; or
-        add an LFB memory-access tracer to confirm whether the kernel ever
-        writes to the framebuffer memslot.
+- [x] **M5 — Input** (i8042 AUX/mouse + keyboard → serio → evdev → EventHub:
+      AUX loopback/IRQ12 and per-byte IRQ delivery fixed; `psmouse` binds
+      `serio1` and creates `/dev/input/event0`; X11 keys and mouse injected;
+      Menu unlocks the lock screen to the Launcher)
+- [x] **M6 — End-to-end integration** (Android `/init` → `switch_root`, UI in
+      a window):
+      - `switch_root /android /init` works with the generated initrd (stock
+        initrd + fresh `system.img` + `scripts/initrd-init`); Android `init`
+        starts in userspace and reaches the lock screen (~60 s).
+      - The bootloader sets `vid_mode=0x0318` at the boot_params header, so
+        setup selects VESA mode `0x118` and fills `screen_info` with
+        `VIDEO_TYPE_VLFB`; built-in `vesafb` binds to the shared-memory LFB at
+        `0x30000000` and provides `/dev/fb0`. A periodic `SIGALRM` interrupts
+        `KVM_RUN` so the X11 render/input loop keeps running (~30 fps).
+      - `snd-dummy` supplies a sound card for AudioFlinger/mediaserver.
+      - PS/2 mouse and keyboard work (`psmouse` on `serio1`, `event0`), and
+        Android's lock screen unlocks on **Menu**. Froyo's input stack has no
+        touchscreen emulation for a relative mouse (it is a trackball), so
+        touch-drag gestures on the lock slider are not used.
       - IDE hard disk emulation (secondary channel `0x170`, IRQ15) works but
         `sd_mod` is not built-in / not in the initrd, so `/dev/sda` cannot be
         mounted (unused path — Android boots from CD-ROM).

@@ -274,8 +274,8 @@ mod tests {
         assert_eq!(pci.access_data(false, 4, 0, 0), 0x0101_8002);
         // subclass/class word at lane 2 must be 0x0101, not the low word.
         assert_eq!(pci.access_data(false, 2, 2, 0), 0x0101);
-        // absent function
-        pci.write_addr(0x8000_0000 | (2 << 11));
+        // absent function (dev 2 is the VGA controller; dev 3 is empty)
+        pci.write_addr(0x8000_0000 | (3 << 11));
         assert_eq!(pci.access_data(false, 4, 0, 0), 0xFFFF_FFFF);
     }
 

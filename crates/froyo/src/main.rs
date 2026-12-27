@@ -23,6 +23,69 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+
+/// Translate an X11 KeySym into PS/2 scancode-set-1 bytes (the guest i8042
+/// runs with translation enabled, so the kernel expects set 1).
+fn keysym_to_ps2(keysym: u64, pressed: bool) -> Option<Vec<u8>> {
+    let (ext, code): (bool, u8) = match keysym {
+        0xff1b => (false, 0x01), // Escape
+        0xff08 => (false, 0x0e), // BackSpace
+        0xff09 => (false, 0x0f), // Tab
+        0xff0d => (false, 0x1c), // Return
+        0xffe3 => (false, 0x1d), // Control_L
+        0xffe1 => (false, 0x2a), // Shift_L
+        0xffe2 => (false, 0x36), // Shift_R
+        0xffe9 => (false, 0x38), // Alt_L
+        0x0020 => (false, 0x39), // space
+        0xffe5 => (false, 0x3a), // Caps_Lock
+        0xffbe..=0xffc7 => (false, 0x3b + (keysym - 0xffbe) as u8), // F1..F10
+        0xffc8 => (false, 0x57), // F11
+        0xffc9 => (false, 0x58), // F12
+        0xff67 => (true, 0x5d),  // Menu (the Froyo keyguard unlock key)
+        0xff50 => (true, 0x47),  // Home
+        0xff51 => (true, 0x4b),  // Left
+        0xff52 => (true, 0x48),  // Up
+        0xff53 => (true, 0x4d),  // Right
+        0xff54 => (true, 0x50),  // Down
+        0xff55 => (true, 0x49),  // Prior
+        0xff56 => (true, 0x51),  // Next
+        0xff57 => (true, 0x4f),  // End
+        0xff63 => (true, 0x52),  // Insert
+        0xffff => (true, 0x53),  // Delete
+        0xffeb => (true, 0x5b),  // Super_L
+        0xffec => (true, 0x5c),  // Super_R
+        0xffe4 => (true, 0x1d),  // Control_R
+        0xffea => (true, 0x38),  // Alt_R
+        _ => {
+            let lower = if (0x41..=0x5a).contains(&keysym) { keysym + 0x20 } else { keysym };
+            let c = match lower as u8 {
+                b'1'..=b'9' if lower <= 0x7f => 0x02 + (lower as u8 - b'1'),
+                b'0' if lower == 0x30 => 0x0b,
+                b'-' => 0x0c,
+                b'=' => 0x0d,
+                b'q' => 0x10, b'w' => 0x11, b'e' => 0x12, b'r' => 0x13,
+                b't' => 0x14, b'y' => 0x15, b'u' => 0x16, b'i' => 0x17,
+                b'o' => 0x18, b'p' => 0x19, b'[' => 0x1a, b']' => 0x1b,
+                b'a' => 0x1e, b's' => 0x1f, b'd' => 0x20, b'f' => 0x21,
+                b'g' => 0x22, b'h' => 0x23, b'j' => 0x24, b'k' => 0x25,
+                b'l' => 0x26, b';' => 0x27, b'\'' => 0x28, b'`' => 0x29,
+                b'\\' => 0x2b, b'z' => 0x2c, b'x' => 0x2d, b'c' => 0x2e,
+                b'v' => 0x2f, b'b' => 0x30, b'n' => 0x31, b'm' => 0x32,
+                b',' => 0x33, b'.' => 0x34, b'/' => 0x35,
+                _ => return None,
+            };
+            (false, c)
+        }
+    };
+    let byte = if pressed { code } else { code | 0x80 };
+    let mut out = Vec::with_capacity(2);
+    if ext {
+        out.push(0xe0);
+    }
+    out.push(byte);
+    Some(out)
+}
+
 fn boot(iso: &str, cmdline: &str, max_steps: u64) -> i32 {
     println!("froyo: booting {iso}");
     let mut machine = match froyo_vmm::Machine::new(iso, cmdline) {
@@ -98,6 +161,25 @@ fn boot(iso: &str, cmdline: &str, max_steps: u64) -> i32 {
     }
 }
 
+/// Empty signal handler used only to interrupt a blocking `KVM_RUN` so the
+/// render/input loop keeps ticking while the guest is idle (`HLT`).
+extern "C" fn tick_handler(_sig: libc::c_int) {}
+
+/// Arrange for a 33 ms `SIGALRM` while the window loop runs.
+fn install_render_ticker() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = tick_handler as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        // No SA_RESTART: KVM_RUN must return EINTR on each tick.
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGALRM, &sa, std::ptr::null_mut());
+        let interval = libc::timeval { tv_sec: 0, tv_usec: 33_000 };
+        let timer = libc::itimerval { it_interval: interval, it_value: interval };
+        libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut());
+    }
+}
+
 fn run_window(iso: &str, cmdline: &str) -> i32 {
     println!("froyo: booting {iso} (X11 window)");
     let mut machine = match froyo_vmm::Machine::new(iso, cmdline) {
@@ -120,10 +202,14 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
         }
     };
 
+    install_render_ticker();
     let mut steps = 0u64;
     let start = std::time::Instant::now();
-    /// A-t-on déjà détecté de l'activité sur le framebuffer (pixels non-nuls) ?
-    /// Une fois détecté, plus besoin de rescanner à chaque rapport.
+    let mut last_blit = start;
+    let mut last_fb_check = start;
+    let mut last_status = start;
+    // A-t-on déjà détecté de l'activité sur le framebuffer (pixels non-nuls) ?
+    // Une fois détecté, plus besoin de rescanner à chaque rapport.
     let mut fb_active = false;
     loop {
         match machine.step() {
@@ -139,56 +225,54 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
         }
         steps += 1;
 
-        x11.blit(machine.fb());
-        if let Some(ev) = x11.poll_mouse() {
-            // X11: dy positive = down; push_mouse expects positive = up.
-            machine.push_mouse(ev.dx, -ev.dy, ev.buttons, ev._wheel);
+        // X11 output is expensive (3 MiB copy + XPutImage): throttle to ~30 fps
+        // instead of once per KVM exit.
+        let now = std::time::Instant::now();
+        if now.duration_since(last_blit) >= std::time::Duration::from_millis(33) {
+            last_blit = now;
+            x11.blit(machine.fb());
+            if let Some(ev) = x11.poll_mouse() {
+                // X11: dy positive = down; push_mouse expects positive = up.
+                machine.push_mouse(ev.dx, -ev.dy, ev.buttons, ev._wheel);
+            }
+            for key in x11.take_keys() {
+                if let Some(bytes) = keysym_to_ps2(key.keysym, key.pressed) {
+                    machine.push_key(&bytes);
+                }
+            }
+            if x11.closed() {
+                println!("[boot] window closed by user after {steps} exits");
+                return 0;
+            }
         }
 
-        if x11.closed() {
-            println!("[boot] window closed by user after {steps} exits");
-            return 0;
-        }
-
-        if steps % 1_000_000 == 0 {
-            let _ = std::io::stdout().flush();
-            let rip = machine.vcpu().get_regs().map(|r| r.rip).unwrap_or(0);
-            eprintln!(
-                "[boot] {:.1}s exits={steps} io={} hlt={} rip={rip:#x}",
-                start.elapsed().as_secs_f64(),
-                machine.io_count,
-                machine.halted_count
-            );
-            // Détection d'activité framebuffer : si des pixels non-nuls
-            // apparaissent, c'est que vesafb (et donc Android) dessine.
-            if !fb_active {
-                let fb = machine.fb();
-                let mut non_zero: u64 = 0;
-                for chunk in fb.chunks(4) {
-                    if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) != 0 {
-                        non_zero += 1;
-                        if non_zero >= 16 {
-                            break;
-                        }
+        if !fb_active && now.duration_since(last_fb_check) >= std::time::Duration::from_millis(500) {
+            last_fb_check = now;
+            let fb = machine.fb();
+            let mut non_zero: u64 = 0;
+            for chunk in fb.chunks(4) {
+                if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) != 0 {
+                    non_zero += 1;
+                    if non_zero >= 16 {
+                        break;
                     }
                 }
+            }
+            let first4: Vec<u32> = fb.chunks(4).take(4).map(|c| {
+                u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+            }).collect();
+            if non_zero > 0 {
+                fb_active = true;
                 eprintln!(
-                    "[fb] scan after {steps} exits: non_zero={non_zero} (fb_active={fb_active})",
+                    "[fb] ACTIVITY detected after {steps} exits ({:.1}s) — guest drawing to LFB",
+                    start.elapsed().as_secs_f64()
                 );
-                // Dump the first 4 u32 of the LFB to see if the guest writes
-                // anything at all to the shared-memory framebuffer.
-                let fb = machine.fb();
-                let first4: Vec<u32> = fb.chunks(4).take(4).map(|c| {
-                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                }).collect();
-                eprintln!("[fb] LFB first4={first4:?}");
-                if non_zero > 0 {
-                    fb_active = true;
-                    eprintln!(
-                        "[fb] ACTIVITY detected after {steps} exits ({:.1}s) — guest drawing to LFB",
-                        start.elapsed().as_secs_f64()
-                    );
-                }
+            } else if now.duration_since(last_status) >= std::time::Duration::from_secs(5) {
+                last_status = now;
+                eprintln!(
+                    "[fb] still blank after {:.1}s exits={steps} io={} hlt={} first4={first4:?}",
+                    start.elapsed().as_secs_f64(), machine.io_count, machine.halted_count
+                );
             }
         }
     }

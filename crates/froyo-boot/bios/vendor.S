@@ -161,8 +161,6 @@ int10_handler:
     movl $0x004f, FR_EAX(%bp)
     jmp .Ldone
 .Lvesa_mode_info:
-    cmpl $0x01ff, FR_ECX(%bp)
-    jne .Lvesa_fail
     push %cx
     push %si
     movw $vbe_mode_info, %si
@@ -176,8 +174,7 @@ int10_handler:
 .Lvesa_set_mode:
     movl FR_EBX(%bp), %eax
     andl $0x01ff, %eax
-    # Accept any VBE mode number (vesafb may try several before settling).
-    movw $0x01ff, current_mode
+    movw %ax, current_mode
     movl $0x004f, FR_EAX(%bp)
     jmp .Ldone
 .Lvesa_get_mode:
@@ -393,7 +390,7 @@ vbe_info:
     .ascii "VESA"
     .word 0x0200
     .long oem_string + 0xE0000000
-    .long 0, 0, 0, 0          # capabilities
+    .long 0                   # capabilities
     .long vbe_modes + 0xE0000000
     .word 128                 # total video memory in 64 KiB units (8 MiB)
     .word 0x0100

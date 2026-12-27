@@ -41,6 +41,8 @@ pub enum VcpuExit {
     },
     /// Guest executed `HLT`.
     Hlt,
+    /// `KVM_RUN` was interrupted by a host signal before any guest exit.
+    Interrupted,
     /// Guest shut down (triple fault / shutdown port).
     Shutdown,
     /// A KVM hypercall (`KVM_HC_*`).
@@ -125,23 +127,23 @@ impl Vcpu {
 
     /// Enter the guest (`KVM_RUN`) and return the exit classification.
     ///
-    /// Retries automatically on `EINTR` (e.g. a delivered signal).
+    /// A host signal (e.g. a periodic timer used to refresh the X11 window
+    /// while the guest is halted) returns [`VcpuExit::Interrupted`] instead of
+    /// looping inside `KVM_RUN` forever.
     pub fn run(&mut self) -> Result<VcpuExit> {
-        loop {
-            // Safety: `self.run` points at this vCPU's mmap'd kvm_run and no
-            // other reference is live across the ioctl.
-            unsafe { (*self.run).immediate_exit = 0 };
-            match sys::ioctl(self.fd, sys::KVM_RUN, "KVM_RUN", 0) {
-                Ok(_) => {}
-                Err(Error::Ioctl { source, .. }) if source.raw_os_error() == Some(libc::EINTR) => {
-                    continue;
-                }
-                Err(e) => return Err(e),
+        // Safety: `self.run` points at this vCPU's mmap'd kvm_run and no
+        // other reference is live across the ioctl.
+        unsafe { (*self.run).immediate_exit = 0 };
+        match sys::ioctl(self.fd, sys::KVM_RUN, "KVM_RUN", 0) {
+            Ok(_) => {}
+            Err(Error::Ioctl { source, .. }) if source.raw_os_error() == Some(libc::EINTR) => {
+                return Ok(VcpuExit::Interrupted);
             }
-            // Safety: KVM_RUN returned 0, so the run region holds a valid,
-            // freshly-written exit; `classify` reads only the matching member.
-            return Ok(unsafe { classify(&*self.run) });
+            Err(e) => return Err(e),
         }
+        // Safety: KVM_RUN returned 0, so the run region holds a valid,
+        // freshly-written exit; `classify` reads only the matching member.
+        Ok(unsafe { classify(&*self.run) })
     }
 
     /// Slice over the I/O data buffer of the most recent `KVM_EXIT_IO`.

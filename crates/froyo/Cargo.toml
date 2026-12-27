@@ -16,3 +16,4 @@ froyo-boot = { path = "../froyo-boot" }
 froyo-kvm = { workspace = true }
 froyo-vmm = { path = "../froyo-vmm" }
 froyo-x11 = { path = "../froyo-x11" }
+libc = { workspace = true }

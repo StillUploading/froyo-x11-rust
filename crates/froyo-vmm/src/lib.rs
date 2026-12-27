@@ -200,7 +200,16 @@ impl Machine {
         let kernel = iso.read_file("/kernel")?;
         let initrd = match std::env::var("FROYO_INITRD") {
             Ok(path) => std::fs::read(&path).map_err(Error::Initrd)?,
-            Err(_) => iso.read_file("/initrd.img")?,
+            Err(_) => {
+                // A locally generated initrd.img (see scripts/make-initrd.sh)
+                // takes precedence over the ISO's slow stock initrd.
+                let local = Path::new("initrd.img");
+                if local.is_file() {
+                    std::fs::read(local).map_err(Error::Initrd)?
+                } else {
+                    iso.read_file("/initrd.img")?
+                }
+            }
         };
 
         let mut mem = GuestMem::new()?;
@@ -321,6 +330,12 @@ impl Machine {
         self.deliver_irqs();
     }
 
+    /// Queue PS/2 keyboard scancode bytes (make/break).
+    pub fn push_key(&mut self, bytes: &[u8]) {
+        self.i8042.push_key(bytes);
+        self.deliver_irqs();
+    }
+
     // ------------------------------------------------------------------
     // Port I/O dispatch
     // ------------------------------------------------------------------
@@ -361,7 +376,7 @@ impl Machine {
                         // Control / alternate status port: return status.
                         hdd.status as u32
                     } else {
-                        hdd.read_cmd((port - 0x170) as u16) as u32
+                        hdd.read_cmd((port - 0x170) as u16, size)
                     }
                 } else {
                     0xFF
@@ -439,7 +454,7 @@ impl Machine {
             // IDE secondary channel command block (0x170-0x177)
             0x170..=0x177 => {
                 if let Some(ref mut hdd) = self.hdd {
-                    hdd.write_cmd((port - 0x170) as u16, value as u8);
+                    hdd.write_cmd((port - 0x170) as u16, size, value);
                 }
             }
             // IDE secondary channel device control (0x376): soft reset, nIEN.
@@ -551,6 +566,7 @@ impl Machine {
                 self.halted_count += 1;
                 Ok(Step::Halted)
             }
+            VcpuExit::Interrupted => Ok(Step::Running),
             VcpuExit::Shutdown => {
                 if self.io_trace {
                     let ram = self.mem.ram();

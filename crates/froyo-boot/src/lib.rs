@@ -242,6 +242,11 @@ pub fn setup(
     let hdr = ZERO_PAGE as usize + HDR_OFFSET;
     // Loader ID 0xFF = undefined / no specific loader.
     ram[hdr + 0x1F] = 0xFF; // type_of_loader (0x210)
+    // Request VESA mode 0x118 (1024x768x32) through the setup code:
+    // vid_mode 0x0318 at header offset 0x1FA (9 bytes into the header).
+    // This makes setup fill screen_info with VIDEO_TYPE_VLFB (0x23), so
+    // vgacon declines the console and does not reserve ports 0x3c0-0x3df.
+    ram[hdr + 9..hdr + 11].copy_from_slice(&0x0318u16.to_le_bytes());
     // Loadflags: keep LOADED_HIGH (0x01) from the image.
     ram[hdr + 0x20] |= 0x01;
     put_u32(ram, hdr + 0x27, INITRD_ADDR); // ramdisk_image (0x218)
@@ -296,8 +301,8 @@ pub fn setup(
 /// `video=-16` removed so the VESA framebuffer (LFB at 0x30000000) can be
 /// detected and used by vesafb / Android SurfaceFlinger.
 pub const DEFAULT_CMDLINE: &str = "initrd=/initrd.img root=/dev/ram0 \
-androidboot_hardware=generic_x86 acpi_sleep=s3_bios,s3_mode quiet \
-SRC= DATA= DPI=240 console=ttyS0,115200 console=tty0";
+androidboot_hardware=generic_x86 acpi_sleep=s3_bios,s3_mode quiet loglevel=0 \
+SRC= DATA= DPI=240 console=ttyS0,115200";
 
 #[cfg(test)]
 mod tests {
