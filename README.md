@@ -97,8 +97,9 @@ These were extracted by parsing the ISO and decompressing the embedded
 - **X11** (`DISPLAY` set) for the window.
 - **Rust** (stable, tested with 1.100).
 - The reference image `android-x86-2.2-generic.iso` in the repository root
-  (not committed — it's 86 MB; obtain it from the Internet Archive item
-  `sjarb_android_2.2`, SHA-1 `22ecdb3582397e3ea9f251aff2a6e0cc97a78e98`).
+  (not committed — it's 86 MB; download it from
+  <https://archive.org/details/sjarb_android_2.2>, SHA-1
+  `22ecdb3582397e3ea9f251aff2a6e0cc97a78e98`).
 
 ### No network downloads
 
@@ -146,6 +147,18 @@ switches root into Android, and reports framebuffer activity:
 The window starts maximized and scales the 1024×768 guest framebuffer to the
 client area. Click the window to give it keyboard focus. Drag the green lock
 icon upward or press **Menu** on the lock screen to unlock to the Launcher.
+
+### Keyboard & mouse controls
+
+| Input | Action |
+|---|---|
+| **Échap / Esc** | Back — closes the current application |
+| **Début / Home** | Return to the Home screen (Launcher) |
+| **Menu** | Unlock the lock screen; on other screens, opens the menu |
+| **Arrow keys** | Move focus / navigate |
+| **Enter** | Validate / click the focused item |
+| Left click + drag | Touch / drag (e.g. slide the lock icon upward) |
+| **Alt+F4** | Close the emulator window |
 
 ### Environment variables (debugging)
 
@@ -214,7 +227,8 @@ Each milestone is a separate commit.
 ## Credits & license
 
 - Android-x86 project (Chih-Wei Huang et al.) for the guest image and kernel.
-- Reference ISO from the Internet Archive item `sjarb_android_2.2`.
+- Reference ISO (`android-x86-2.2-generic.iso`) from the Internet Archive
+  item [`sjarb_android_2.2`](https://archive.org/details/sjarb_android_2.2).
 - This project: **MIT** — see [LICENSE](LICENSE).
 
 Android is a trademark of Google LLC. This project is not affiliated with or
