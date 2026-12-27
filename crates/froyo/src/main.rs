@@ -20,6 +20,7 @@ fn usage() -> ! {
     eprintln!("  froyo --boot <iso>        boot the ISO under KVM, console on stdout");
     eprintln!("  froyo [<iso>]             boot and show the X11 window");
     eprintln!("  FROYO_CMDLINE=...         override the kernel command line");
+    eprintln!("  FROYO_NET=1               enable the NE2000 NIC + slirp4netns network");
     std::process::exit(2);
 }
 
@@ -419,8 +420,14 @@ fn selftest() -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmdline = std::env::var("FROYO_CMDLINE")
+    let mut cmdline = std::env::var("FROYO_CMDLINE")
         .unwrap_or_else(|_| froyo_boot::DEFAULT_CMDLINE.to_string());
+    let net_opt = std::env::var("FROYO_NET").unwrap_or_default();
+    if matches!(net_opt.as_str(), "1" | "true" | "yes" | "on")
+        && !cmdline.split_whitespace().any(|t| t == "froyo_net=1")
+    {
+        cmdline.push_str(" froyo_net=1");
+    }
     let default_iso = "android-x86-2.2-generic.iso";
     let code = match args.as_slice() {
         [flag] if flag == "--selftest" => selftest(),

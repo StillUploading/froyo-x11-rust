@@ -236,7 +236,14 @@ movement stays synchronised.
 ### 5.1 Network
 
 The guest kernel has all common Ethernet drivers as modules (`e1000`,
-`pcnet32`, `8139too`, `ne2k-pci`). The VMM exposes a **Realtek RTL8029 /
+`pcnet32`, `8139too`, `ne2k-pci`). The network is **opt-in**: `./start.sh
+--network` sets `FROYO_NET=1`, which appends `froyo_net=1` to the kernel
+command line; the VMM only spawns `slirp4netns` and the initrd only loads
+`ne2k-pci`/starts `dhcpcd` when that flag is present. By default the VMM
+exposes the NIC PCI function but no backend is started and the guest does not
+load the driver.
+
+When enabled, the VMM exposes a **Realtek RTL8029 /
 NE2000-compatible PCI function** at `00:03.0` (`10ec:8029`, 32-byte PIO BAR0
 initially at `0xC100`, PIRQ C → IRQ11). `froyo-vmm/src/nic.rs` emulates the
 DP8390 register set (page 0/1/2, remote DMA read/write port at `+0x10`, reset

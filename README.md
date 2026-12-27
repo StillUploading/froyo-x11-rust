@@ -12,8 +12,8 @@ the guest framebuffer into an X11 window.
 > framebuffer, the guest pointer is aligned with the host pointer, and dragging
 > the green lock upward (or pressing **Menu**) unlocks to the Launcher. X11
 > mouse motion/buttons and keyboard keys are injected through the emulated PS/2
-> controller, and an emulated NE2000 NIC provides Internet access through
-> `slirp4netns`. See the [roadmap](#roadmap) and
+> controller; optional Internet access is available with `./start.sh --network`
+> (emulated NE2000 NIC + `slirp4netns`). See the [roadmap](#roadmap) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
@@ -75,8 +75,9 @@ framebuffer).
    and sends relative PS/2 deltas to keep it aligned with the host pointer
    (including when the window is resized/scaled). The **Menu** key also unlocks
    the lock screen.
-5. **Network** — a PCI **RTL8029/NE2000** NIC is exposed at `00:03.0`; the guest
-   loads `ne2k-pci.ko` (`8390.ko`) and gets `eth0`. The VMM exchanges Ethernet
+5. **Network (optional, `--network`)** — a PCI **RTL8029/NE2000** NIC is
+   exposed at `00:03.0`; the guest loads `ne2k-pci.ko` (`8390.ko`) and gets
+   `eth0`. The VMM exchanges Ethernet
    frames over a `SOCK_DGRAM` socketpair with a `slirp4netns` child process
    (`--netns-type=tapfd`), giving the guest DHCP/NAT/DNS/Internet
    (`10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`) without root or TAP setup.
@@ -104,8 +105,8 @@ These were extracted by parsing the ISO and decompressing the embedded
 - **Linux x86_64** host with **KVM** available (`/dev/kvm`, user in the `kvm` group).
 - **X11** (`DISPLAY` set) for the window.
 - **Rust** (stable, tested with 1.100).
-- **`slirp4netns`** for user-mode networking (package `slirp4netns`; if absent
-  the VM still boots, network is disabled, or set `FROYO_NO_NET=1`).
+- **`slirp4netns`** (package `slirp4netns`) only for `./start.sh --network`
+  (user-mode networking; the default boot has no network and needs nothing).
 - The reference image `android-x86-2.2-generic.iso` in the repository root
   (not committed — it's 86 MB; download it from
   <https://archive.org/details/sjarb_android_2.2>, SHA-1
@@ -137,6 +138,9 @@ cargo build --release --offline
 
 # Convenience launcher: builds initrd.img from the ISO on first run, then boots
 ./start.sh
+
+# Same with Internet access (NE2000 NIC + slirp4netns)
+./start.sh --network
 ```
 
 `scripts/make-initrd.sh` builds a local `initrd.img` from the ISO (extracting
@@ -181,7 +185,8 @@ icon upward or press **Menu** on the lock screen to unlock to the Launcher.
 | `FROYO_IDE_TRACE=1` | Trace IDE register accesses |
 | `FROYO_I8042_TRACE=1` | Trace PS/2 controller commands, AUX loopback, IRQ and mouse packets |
 | `FROYO_NIC_TRACE=1` | Trace NE2000 register/DMA/TX/RX activity |
-| `FROYO_NO_NET=1` | Disable the user-mode network backend |
+| `FROYO_NET=1` | Enable network (same as `./start.sh --network`) |
+| `FROYO_NO_NET=1` | Force-disable network even if requested |
 | `FROYO_SERIAL_TRACE=1` | Trace UART register writes |
 
 ## Project layout
@@ -225,8 +230,9 @@ docs/
         `0x30000000` and provides `/dev/fb0`. A periodic `SIGALRM` interrupts
         `KVM_RUN` so the X11 render/input loop keeps running (~30 fps).
       - `snd-dummy` supplies a sound card for AudioFlinger/mediaserver.
-      - `ne2k-pci` provides `eth0`; `slirp4netns` gives DHCP/NAT/DNS, and the
-        initrd starts `dhcpcd` + sets `net.dns1/2` (ping and HTTP/TCP verified).
+      - Optional `--network`: `ne2k-pci` provides `eth0`; `slirp4netns` gives
+        DHCP/NAT/DNS, and the initrd starts `dhcpcd` + sets `net.dns1/2` (ping
+        and HTTP/TCP verified). Network is off by default.
       - PS/2 mouse and keyboard work (`psmouse` on `serio1`, `event0`).
         Android-x86 draws a guest pointer; the host keeps it aligned with the
         host pointer via relative PS/2 deltas once the Android UI is painted,

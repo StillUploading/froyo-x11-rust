@@ -250,10 +250,11 @@ impl Machine {
         if hdd.is_some() {
             eprintln!("[hdd] secondary-channel IDE hard disk enabled");
         }
-        let net = if std::env::var("FROYO_NO_NET").is_ok() {
-            None
-        } else {
+        let net_requested = cmdline.split_whitespace().any(|t| t == "froyo_net=1");
+        let net = if net_requested && std::env::var("FROYO_NO_NET").is_err() {
             net::NetBackend::spawn()
+        } else {
+            None
         };
         Ok(Machine {
             kvm,

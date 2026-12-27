@@ -12,7 +12,7 @@
 - ✅ Pointeur Android aligné sur le pointeur hôte (correction absolue depuis le centre du framebuffer, sans clamp des grands déplacements)
 - ✅ Fenêtre X11 démarrée maximisée (EWMH) et framebuffer 1024×768 mis à l'échelle de la zone cliente
 - ✅ Écran de verrouillage déverrouillé par glissement du cadenas vert vers le haut **ou** touche **Menu** → Launcher affiché
-- ✅ Réseau : NIC PCI RTL8029/NE2000 (`ne2k-pci`/`8390`) → `eth0`, backend `slirp4netns` sur socketpair `tapfd`, DHCP 10.0.2.15 / gw 10.0.2.2 / DNS 10.0.2.3, service `dhcpcd` + `net.dns1` auto, ping/DNS/HTTP TCP validés
+- ✅ Réseau optionnel (`./start.sh --network`) : NIC PCI RTL8029/NE2000 (`ne2k-pci`/`8390`) → `eth0`, backend `slirp4netns` sur socketpair `tapfd`, DHCP 10.0.2.15 / gw 10.0.2.2 / DNS 10.0.2.3, service `dhcpcd` + `net.dns1` auto, ping/DNS/HTTP TCP validés
 
 ## Fichiers concernés
 - `crates/froyo-boot/src/lib.rs` — `vid_mode=0x0318`, `DEFAULT_CMDLINE`
@@ -36,4 +36,4 @@
 5. `./start.sh` construit `initrd.img` depuis l'ISO au premier lancement puis démarre Android
 6. Glisser le cadenas vert vers le haut (ou touche **Menu**) déverrouille vers le Launcher
 7. Le pointeur Android coïncide avec le pointeur X11 et la fenêtre est maximisée
-8. `eth0` obtient 10.0.2.15 par DHCP ; DNS et HTTP fonctionnent vers Internet
+8. Avec `--network`, `eth0` obtient 10.0.2.15 par DHCP ; DNS et HTTP fonctionnent vers Internet (désactivé par défaut)
