@@ -262,6 +262,13 @@ service to start Android's disabled `dhcpcd` plus a small script that copies
 Verified from the guest: DHCP, ICMP to `1.1.1.1`, DNS resolution and HTTP/TCP
 via netcat.
 
+With `./start.sh --adb` (`froyo_adb=1` on the kernel command line), the initrd
+appends `setprop service.adb.tcp.port 5555` + `start adbd` to init.rc, and the
+VMM starts `slirp4netns` with `--api-socket` and sends an `add_hostfwd` request
+for `tcp 127.0.0.1:5555 → 10.0.2.15:5555`. Host `adb connect 127.0.0.1:5555`
+then yields a root shell (Android 2.2 `adbd` predates RSA authentication; the
+forward is bound to localhost only).
+
 ---
 
 ## 6. Storage strategy

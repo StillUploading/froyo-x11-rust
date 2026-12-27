@@ -87,6 +87,15 @@ on boot
     start dhcpcd
     start dnsprop
 EOS
+
+    if grep -q 'froyo_adb=1' /proc/cmdline; then
+        cat >> /android/init.rc <<'EOS'
+
+on boot
+    setprop service.adb.tcp.port 5555
+    start adbd
+EOS
+    fi
 fi
 
 echo "=== switch_root /android /init ==="

@@ -5,18 +5,24 @@
 //! That gives the guest DHCP/DNS/NAT/TCP/UDP through the host's network
 //! without requiring root, TAP setup, or extra Rust crates.
 
+use std::io::{Read, Write};
 use std::os::unix::io::RawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct NetBackend {
     fd: RawFd,
     child: Child,
+    api_socket: Option<PathBuf>,
 }
 
 impl NetBackend {
     /// Start `slirp4netns` attached to one end of a socketpair.
-    pub fn spawn() -> Option<Self> {
+    /// When `api_socket` is supplied, the QMP-like control socket is enabled.
+    pub fn spawn(api_socket: Option<PathBuf>) -> Option<Self> {
         let mut fds = [0 as libc::c_int; 2];
         let rc = unsafe {
             libc::socketpair(
@@ -45,7 +51,12 @@ impl NetBackend {
         }
 
         let mut cmd = Command::new("slirp4netns");
-        cmd.args(["--netns-type=tapfd", "3"])
+        cmd.args(["--netns-type=tapfd"]);
+        if let Some(ref path) = api_socket {
+            let _ = std::fs::remove_file(path);
+            cmd.arg(format!("--api-socket={}", path.display()));
+        }
+        cmd.arg("3")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -70,7 +81,43 @@ impl NetBackend {
         };
         unsafe { libc::close(child_fd); }
         eprintln!("[net] user-mode network started (slirp4netns, 10.0.2.0/24)");
-        Some(Self { fd: host_fd, child })
+        Some(Self { fd: host_fd, child, api_socket })
+    }
+
+    /// Expose a host TCP port to a guest TCP port via the slirp4netns API.
+    pub fn add_hostfwd(&self, host_port: u16, guest_addr: &str, guest_port: u16) -> bool {
+        let Some(ref path) = self.api_socket else {
+            return false;
+        };
+        let req = format!(
+            "{{\"execute\":\"add_hostfwd\",\"arguments\":{{\"proto\":\"tcp\",\"host_addr\":\"127.0.0.1\",\"host_port\":{host_port},\"guest_addr\":\"{guest_addr}\",\"guest_port\":{guest_port}}}}}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match UnixStream::connect(path) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    eprintln!("[net] API socket connect failed: {e}");
+                    return false;
+                }
+            }
+        };
+        if stream.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        if resp.contains("\"return\"") {
+            eprintln!("[adb] forwarding 127.0.0.1:{host_port} -> guest {guest_addr}:{guest_port}");
+            true
+        } else {
+            eprintln!("[adb] hostfwd failed: {resp}");
+            false
+        }
     }
 
     pub fn send_frame(&mut self, frame: &[u8]) {
@@ -126,5 +173,8 @@ impl Drop for NetBackend {
         let _ = self.child.kill();
         let _ = self.child.wait();
         unsafe { libc::close(self.fd); }
+        if let Some(ref path) = self.api_socket {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

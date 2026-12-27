@@ -21,6 +21,7 @@ fn usage() -> ! {
     eprintln!("  froyo [<iso>]             boot and show the X11 window");
     eprintln!("  FROYO_CMDLINE=...         override the kernel command line");
     eprintln!("  FROYO_NET=1               enable the NE2000 NIC + slirp4netns network");
+    eprintln!("  FROYO_ADB=1               enable network + adbd TCP (adb connect 127.0.0.1:5555)");
     std::process::exit(2);
 }
 
@@ -422,11 +423,17 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cmdline = std::env::var("FROYO_CMDLINE")
         .unwrap_or_else(|_| froyo_boot::DEFAULT_CMDLINE.to_string());
+    let truthy = |v: String| matches!(v.as_str(), "1" | "true" | "yes" | "on");
     let net_opt = std::env::var("FROYO_NET").unwrap_or_default();
-    if matches!(net_opt.as_str(), "1" | "true" | "yes" | "on")
+    let adb_opt = std::env::var("FROYO_ADB").unwrap_or_default();
+    let adb_requested = truthy(adb_opt);
+    if (truthy(net_opt) || adb_requested)
         && !cmdline.split_whitespace().any(|t| t == "froyo_net=1")
     {
         cmdline.push_str(" froyo_net=1");
+    }
+    if adb_requested && !cmdline.split_whitespace().any(|t| t == "froyo_adb=1") {
+        cmdline.push_str(" froyo_adb=1");
     }
     let default_iso = "android-x86-2.2-generic.iso";
     let code = match args.as_slice() {

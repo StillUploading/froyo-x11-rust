@@ -13,7 +13,8 @@ the guest framebuffer into an X11 window.
 > the green lock upward (or pressing **Menu**) unlocks to the Launcher. X11
 > mouse motion/buttons and keyboard keys are injected through the emulated PS/2
 > controller; optional Internet access is available with `./start.sh --network`
-> (emulated NE2000 NIC + `slirp4netns`). See the [roadmap](#roadmap) and
+> (emulated NE2000 NIC + `slirp4netns`), and `./start.sh --adb` also exposes a
+> root `adb shell` on `127.0.0.1:5555`. See the [roadmap](#roadmap) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
@@ -106,7 +107,8 @@ These were extracted by parsing the ISO and decompressing the embedded
 - **X11** (`DISPLAY` set) for the window.
 - **Rust** (stable, tested with 1.100).
 - **`slirp4netns`** (package `slirp4netns`) only for `./start.sh --network`
-  (user-mode networking; the default boot has no network and needs nothing).
+  or `--adb` (user-mode networking; the default boot has no network and needs nothing).
+- **`adb`** (Android platform-tools) on the host only for `./start.sh --adb`.
 - The reference image `android-x86-2.2-generic.iso` in the repository root
   (not committed — it's 86 MB; download it from
   <https://archive.org/details/sjarb_android_2.2>, SHA-1
@@ -141,6 +143,9 @@ cargo build --release --offline
 
 # Same with Internet access (NE2000 NIC + slirp4netns)
 ./start.sh --network
+
+# Network + root adb shell forwarded on 127.0.0.1:5555
+./start.sh --adb
 ```
 
 `scripts/make-initrd.sh` builds a local `initrd.img` from the ISO (extracting
@@ -161,6 +166,26 @@ switches root into Android, and reports framebuffer activity:
 The window starts maximized and scales the 1024×768 guest framebuffer to the
 client area. Click the window to give it keyboard focus. Drag the green lock
 icon upward or press **Menu** on the lock screen to unlock to the Launcher.
+
+### ADB shell
+
+Start the VM with ADB enabled (this implies `--network`):
+
+```sh
+./start.sh --adb
+```
+
+Then from another terminal:
+
+```sh
+adb connect 127.0.0.1:5555
+adb shell
+# or directly: adb -s 127.0.0.1:5555 shell
+```
+
+`adbd` runs as root in TCP mode on guest port 5555; `slirp4netns` forwards it
+to `127.0.0.1:5555` on the host (localhost only). Disconnect with
+`adb disconnect 127.0.0.1:5555`.
 
 ### Keyboard & mouse controls
 
@@ -186,6 +211,7 @@ icon upward or press **Menu** on the lock screen to unlock to the Launcher.
 | `FROYO_I8042_TRACE=1` | Trace PS/2 controller commands, AUX loopback, IRQ and mouse packets |
 | `FROYO_NIC_TRACE=1` | Trace NE2000 register/DMA/TX/RX activity |
 | `FROYO_NET=1` | Enable network (same as `./start.sh --network`) |
+| `FROYO_ADB=1` | Enable network + adbd TCP 5555 (same as `./start.sh --adb`) |
 | `FROYO_NO_NET=1` | Force-disable network even if requested |
 | `FROYO_SERIAL_TRACE=1` | Trace UART register writes |
 
@@ -233,6 +259,10 @@ docs/
       - Optional `--network`: `ne2k-pci` provides `eth0`; `slirp4netns` gives
         DHCP/NAT/DNS, and the initrd starts `dhcpcd` + sets `net.dns1/2` (ping
         and HTTP/TCP verified). Network is off by default.
+      - Optional `--adb`: starts Android's `adbd` in TCP mode on guest 5555 and
+        adds a `slirp4netns` host forward `127.0.0.1:5555`; `adb connect
+        127.0.0.1:5555 && adb shell` confirmed (`uid=0(root)`, Android 2.2
+        `adbd` has no RSA auth — bound to localhost only).
       - PS/2 mouse and keyboard work (`psmouse` on `serio1`, `event0`).
         Android-x86 draws a guest pointer; the host keeps it aligned with the
         host pointer via relative PS/2 deltas once the Android UI is painted,

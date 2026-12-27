@@ -251,8 +251,20 @@ impl Machine {
             eprintln!("[hdd] secondary-channel IDE hard disk enabled");
         }
         let net_requested = cmdline.split_whitespace().any(|t| t == "froyo_net=1");
+        let adb_requested = cmdline.split_whitespace().any(|t| t == "froyo_adb=1");
+        let api_socket = if adb_requested {
+            Some(std::env::temp_dir().join(format!("froyo-slirp-{}.sock", std::process::id())))
+        } else {
+            None
+        };
         let net = if net_requested && std::env::var("FROYO_NO_NET").is_err() {
-            net::NetBackend::spawn()
+            let backend = net::NetBackend::spawn(api_socket);
+            if adb_requested {
+                if let Some(ref b) = backend {
+                    b.add_hostfwd(5555, "10.0.2.15", 5555);
+                }
+            }
+            backend
         } else {
             None
         };
