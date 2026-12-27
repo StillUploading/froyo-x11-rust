@@ -222,12 +222,16 @@ The guest has `SERIO_I8042=y`, `INPUT_MOUSE=y`, `INPUT_EVDEV=y`. Android 2.2's
 - the guest's `serio` → `input` → `evdev` path produces the events Android
   expects. **No guest modification.**
 
-Froyo 2.2 predates touchscreen-style mouse pointer injection: `KeyInputQueue`
-classifies a relative mouse (`BTN_MOUSE` + `REL_X/REL_Y`) as a **trackball**,
-which drives D-pad focus/center-click rather than touch gestures. The lock
-screen's sliding unlock widget is touch-only, so the supported interaction is
-to click the window for keyboard focus and press **Menu** to reach the
-Launcher; mouse movement/click then acts as trackball navigation.
+Android-x86 2.2 renders a guest pointer; on this image dragging the green lock
+upward unlocks to the Launcher, and the **Menu** key does as well. Because
+mouse motion arrives over the relative PS/2 protocol, the host tracks the
+guest pointer from its initial position (framebuffer centre, 512×384) and maps
+the host pointer's window-local position back into guest framebuffer coordinates
+before computing the delta to inject. Injection only begins after Android has
+drawn its UI; early packets would otherwise be consumed by the kernel before
+`EventHub` opens `event0`, leaving a constant pointer offset. Large deltas are
+split into multiple 127-unit PS/2 packets without clamping so fast pointer
+movement stays synchronised.
 
 ---
 

@@ -32,6 +32,9 @@ const KEY_RELEASE_MASK: c_long = 1 << 1;
 const KEY_PRESS: c_int = 2;
 const KEY_RELEASE: c_int = 3;
 const BUTTON_PRESS: c_int = 4;
+const CONFIGURE_NOTIFY: c_int = 22;
+const XA_ATOM: c_ulong = 4;
+const PROP_MODE_REPLACE: c_int = 0;
 
 const BUTTON1_MASK: c_uint = 1 << 8; // left
 const BUTTON2_MASK: c_uint = 1 << 9; // middle
@@ -57,6 +60,27 @@ struct XKeyEvent {
     _state: c_uint,
     keycode: c_uint,
     _same_screen: c_int,
+}
+
+/// X11 `XConfigureEvent` layout (fields we need; matches Xlib on 64-bit).
+#[repr(C)]
+struct XConfigureEvent {
+    _type: c_int,
+    _pad: c_int,
+    _serial: c_ulong,
+    _send_event: c_int,
+    _pad2: c_int,
+    _display: *mut libc::c_void,
+    _event: c_ulong,
+    _window: c_ulong,
+    _x: c_int,
+    _y: c_int,
+    width: c_int,
+    height: c_int,
+    _border_width: c_int,
+    _pad3: c_int,
+    _above: c_ulong,
+    _override_redirect: c_int,
 }
 
 #[link(name = "X11")]
@@ -142,15 +166,26 @@ extern "C" {
         revert_to: c_int,
         time: c_ulong,
     );
+    fn XChangeProperty(
+        display: *mut libc::c_void,
+        w: c_ulong,
+        property: c_ulong,
+        type_: c_ulong,
+        format: c_int,
+        mode: c_int,
+        data: *const u8,
+        nelements: c_int,
+    );
+    fn XFree(data: *mut libc::c_void) -> c_int;
 }
 
-/// One relative mouse movement to inject into the guest PS/2 controller.
+/// Absolute pointer position in guest-framebuffer coordinates.
 ///
-/// `dy` is positive **downwards** (X11 convention); the caller is responsible
+/// `y` is positive **downwards** (X11 convention); the caller is responsible
 /// for flipping it for `Machine::push_mouse` (which expects positive = up).
 pub struct MouseEvent {
-    pub dx: i32,
-    pub dy: i32,
+    pub x: i32,
+    pub y: i32,
     pub buttons: u8, // bit 0 = left, bit 1 = middle, bit 2 = right
     pub _wheel: i32,
 }
@@ -167,15 +202,16 @@ pub struct X11 {
     window: c_ulong,
     gc: c_ulong,
     image: *mut libc::c_void,
+    /// Guest framebuffer dimensions.
     width: c_int,
     height: c_int,
-    /// Scratch pixel buffer copied into the XImage on each blit.
+    /// Current X11 client-area dimensions (may be larger than the guest FB,
+    /// e.g. after the window is maximized).
+    out_width: c_int,
+    out_height: c_int,
+    /// Scratch pixel buffer (scaled to `out_width × out_height`) copied into
+    /// the XImage on each blit.
     pixels: Vec<u32>,
-    last_x: c_int,
-    last_y: c_int,
-    has_last: bool,
-    buttons: u8,
-    wm_delete_window: c_ulong,
     closed: bool,
     keys: Vec<KeyEvent>,
 }
@@ -220,6 +256,34 @@ impl X11 {
             );
             XSetWMProtocols(display, window, &atom as *const c_ulong as *mut c_ulong, 1);
 
+            // Ask the window manager to start maximized (EWMH).
+            let net_wm_state = XInternAtom(
+                display,
+                b"_NET_WM_STATE\0".as_ptr() as *const c_char,
+                0,
+            );
+            let max_horz = XInternAtom(
+                display,
+                b"_NET_WM_STATE_MAXIMIZED_HORZ\0".as_ptr() as *const c_char,
+                0,
+            );
+            let max_vert = XInternAtom(
+                display,
+                b"_NET_WM_STATE_MAXIMIZED_VERT\0".as_ptr() as *const c_char,
+                0,
+            );
+            let states = [max_horz, max_vert];
+            XChangeProperty(
+                display,
+                window,
+                net_wm_state,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                states.as_ptr() as *const u8,
+                2,
+            );
+
             XMapWindow(display, window);
             XFlush(display);
 
@@ -250,12 +314,9 @@ impl X11 {
                 image,
                 width: width as c_int,
                 height: height as c_int,
+                out_width: width as c_int,
+                out_height: height as c_int,
                 pixels,
-                last_x: 0,
-                last_y: 0,
-                has_last: false,
-                buttons: 0,
-                wm_delete_window: atom,
                 closed: false,
                 keys: Vec::new(),
             })
@@ -266,11 +327,25 @@ impl X11 {
     /// window and push it to the X server.
     pub fn blit(&mut self, fb: &[u8]) {
         unsafe {
-            let n = (self.width as usize) * (self.height as usize);
-            assert!(n * 4 <= fb.len(), "framebuffer too small for mode");
-            let src = fb.as_ptr() as *const u32;
-            for i in 0..n {
-                self.pixels[i] = *src.add(i);
+            let sw = self.width as usize;
+            let sh = self.height as usize;
+            let ow = self.out_width as usize;
+            let oh = self.out_height as usize;
+            assert!(sw * sh * 4 <= fb.len(), "framebuffer too small for mode");
+            let src = std::slice::from_raw_parts(fb.as_ptr() as *const u32, sw * sh);
+            if sw == ow && sh == oh {
+                self.pixels.copy_from_slice(src);
+            } else {
+                // Nearest-neighbour scale to the window size so a maximized
+                // window fills its client area with the guest framebuffer.
+                for y in 0..oh {
+                    let sy = y * sh / oh;
+                    let srow = &src[sy * sw..(sy + 1) * sw];
+                    let drow = &mut self.pixels[y * ow..(y + 1) * ow];
+                    for x in 0..ow {
+                        drow[x] = srow[x * sw / ow];
+                    }
+                }
             }
             XPutImage(
                 self.display,
@@ -281,18 +356,42 @@ impl X11 {
                 0,
                 0,
                 0,
-                self.width as c_uint,
-                self.height as c_uint,
+                self.out_width as c_uint,
+                self.out_height as c_uint,
             );
             XFlush(self.display);
         }
     }
 
-    /// Drain pending X11 events and report at most one mouse delta since the
-    /// last call. Returns `None` when nothing changed.
-    ///
-    /// The pointer position is polled with `XQueryPointer` so we get motion
-    /// even when the guest does not generate X events.
+    fn resize_output(&mut self, width: c_int, height: c_int) {
+        if width <= 0 || height <= 0 || (width == self.out_width && height == self.out_height) {
+            return;
+        }
+        self.out_width = width;
+        self.out_height = height;
+        self.pixels = vec![0u32; (width as usize) * (height as usize)];
+        unsafe {
+            if !self.image.is_null() {
+                XFree(self.image);
+            }
+            self.image = XCreateImage(
+                self.display,
+                std::ptr::null_mut(),
+                24,
+                ZPIXMAP,
+                0,
+                self.pixels.as_mut_ptr() as *mut c_char,
+                width as c_uint,
+                height as c_uint,
+                32,
+                width * 4,
+            );
+        }
+    }
+
+    /// Drain pending X11 events and report the current pointer position in
+    /// guest-framebuffer coordinates. Returns `None` while the pointer is
+    /// outside the window or if `XQueryPointer` fails.
     pub fn poll_mouse(&mut self) -> Option<MouseEvent> {
         unsafe {
             while XPending(self.display) > 0 {
@@ -308,6 +407,10 @@ impl X11 {
                     // Clicking the guest surface focuses the window so keyboard
                     // input works even with a click-to-type window manager.
                     XSetInputFocus(self.display, self.window, 2, 0);
+                } else if evtype == CONFIGURE_NOTIFY {
+                    let cfg = ev.as_ptr() as *const XConfigureEvent;
+                    let (nw, nh) = ((*cfg).width, (*cfg).height);
+                    self.resize_output(nw, nh);
                 } else if evtype == KEY_PRESS || evtype == KEY_RELEASE {
                     let key = ev.as_mut_ptr() as *mut XKeyEvent;
                     let keysym = XLookupKeysym(key, 0);
@@ -320,23 +423,23 @@ impl X11 {
 
             let mut root = 0u64;
             let mut child = 0u64;
-            let mut rx = 0i32;
-            let mut ry = 0i32;
-            let mut _wx = 0i32;
-            let mut _wy = 0i32;
+            let mut _rx = 0i32;
+            let mut _ry = 0i32;
+            let mut wx = 0i32;
+            let mut wy = 0i32;
             let mut mask = 0u32;
             let ok = XQueryPointer(
                 self.display,
                 self.window,
                 &mut root as *mut u64 as *mut c_ulong,
                 &mut child as *mut u64 as *mut c_ulong,
-                &mut rx,
-                &mut ry,
-                &mut _wx,
-                &mut _wy,
+                &mut _rx,
+                &mut _ry,
+                &mut wx,
+                &mut wy,
                 &mut mask as *mut u32 as *mut c_uint,
             );
-            if ok == 0 {
+            if ok == 0 || wx < 0 || wy < 0 || wx >= self.out_width || wy >= self.out_height {
                 return None;
             }
 
@@ -344,27 +447,13 @@ impl X11 {
                 | (((mask & BUTTON2_MASK) != 0) as u8) << 1
                 | (((mask & BUTTON3_MASK) != 0) as u8) << 2;
 
-            if !self.has_last {
-                self.last_x = rx;
-                self.last_y = ry;
-                self.has_last = true;
-                self.buttons = buttons;
-                return None;
-            }
-
-            let dx = rx - self.last_x;
-            let dy = ry - self.last_y;
-            self.last_x = rx;
-            self.last_y = ry;
-
-            if dx == 0 && dy == 0 && buttons == self.buttons {
-                return None;
-            }
-            self.buttons = buttons;
+            // Map the window-local pixel back into guest framebuffer coordinates.
+            let gx = wx * self.width / self.out_width;
+            let gy = wy * self.height / self.out_height;
 
             Some(MouseEvent {
-                dx,
-                dy,
+                x: gx,
+                y: gy,
                 buttons,
                 _wheel: 0,
             })

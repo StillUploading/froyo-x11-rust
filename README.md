@@ -8,10 +8,12 @@ modular Virtual Machine Monitor (VMM) that talks to `/dev/kvm` directly and rend
 the guest framebuffer into an X11 window.
 
 > **Status:** Android 2.2 boots under native KVM to a live, interactive UI in
-> the X11 window: the lock screen renders on the shared-memory framebuffer and
-> the **Menu** key unlocks it to the Launcher. X11 mouse motion/buttons and
-> keyboard keys are injected through the emulated PS/2 controller. See the
-> [roadmap](#roadmap) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> the maximized X11 window: the lock screen renders on the shared-memory
+> framebuffer, the guest pointer is aligned with the host pointer, and dragging
+> the green lock upward (or pressing **Menu**) unlocks to the Launcher. X11
+> mouse motion/buttons and keyboard keys are injected through the emulated PS/2
+> controller. See the [roadmap](#roadmap) and
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -68,8 +70,10 @@ framebuffer).
 4. **Input** — we emulate the **Intel 8042** (PS/2) controller and feed X11
    keyboard and mouse events into it; the guest's `i8042`/`serio`/`evdev` stack
    turns them into `/dev/input/event*`, which Android 2.2's `EventHub` consumes.
-   Froyo classifies the relative PS/2 mouse as a trackball (D-pad navigation and
-   center click); the **Menu** key is handled by the lock screen to unlock.
+   The host tracks the guest pointer from its known start at framebuffer centre
+   and sends relative PS/2 deltas to keep it aligned with the host pointer
+   (including when the window is resized/scaled). The **Menu** key also unlocks
+   the lock screen.
 
 ## Key facts about the guest (verified from the ISO)
 
@@ -139,9 +143,9 @@ switches root into Android, and reports framebuffer activity:
 [fb] ACTIVITY detected after ... exits — guest drawing to LFB
 ```
 
-Click the window to give it keyboard focus. Press **Menu** on the lock screen
-to unlock to the Launcher. Froyo treats the PS/2 mouse as a trackball, so it
-navigates with D-pad focus/center-click rather than touch gestures.
+The window starts maximized and scales the 1024×768 guest framebuffer to the
+client area. Click the window to give it keyboard focus. Drag the green lock
+icon upward or press **Menu** on the lock screen to unlock to the Launcher.
 
 ### Environment variables (debugging)
 
@@ -183,7 +187,8 @@ docs/
 - [x] **M5 — Input** (i8042 AUX/mouse + keyboard → serio → evdev → EventHub:
       AUX loopback/IRQ12 and per-byte IRQ delivery fixed; `psmouse` binds
       `serio1` and creates `/dev/input/event0`; X11 keys and mouse injected;
-      Menu unlocks the lock screen to the Launcher)
+      pointer aligned to the host cursor; drag-to-unlock and Menu unlock the
+      lock screen to the Launcher)
 - [x] **M6 — End-to-end integration** (Android `/init` → `switch_root`, UI in
       a window):
       - `switch_root /android /init` works with the generated initrd (stock
@@ -195,10 +200,11 @@ docs/
         `0x30000000` and provides `/dev/fb0`. A periodic `SIGALRM` interrupts
         `KVM_RUN` so the X11 render/input loop keeps running (~30 fps).
       - `snd-dummy` supplies a sound card for AudioFlinger/mediaserver.
-      - PS/2 mouse and keyboard work (`psmouse` on `serio1`, `event0`), and
-        Android's lock screen unlocks on **Menu**. Froyo's input stack has no
-        touchscreen emulation for a relative mouse (it is a trackball), so
-        touch-drag gestures on the lock slider are not used.
+      - PS/2 mouse and keyboard work (`psmouse` on `serio1`, `event0`).
+        Android-x86 draws a guest pointer; the host keeps it aligned with the
+        host pointer via relative PS/2 deltas once the Android UI is painted,
+        and scales framebuffer output when the window is maximized. Dragging
+        the green lock upward or pressing **Menu** unlocks to the Launcher.
       - IDE hard disk emulation (secondary channel `0x170`, IRQ15) works but
         `sd_mod` is not built-in / not in the initrd, so `/dev/sda` cannot be
         mounted (unused path — Android boots from CD-ROM).

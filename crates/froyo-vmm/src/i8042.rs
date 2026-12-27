@@ -399,8 +399,8 @@ impl I8042 {
         if !self.mouse_streaming {
             return;
         }
-        let dx = dx.clamp(-255, 255);
-        let dy = dy.clamp(-255, 255);
+        let dx = dx.clamp(-4096, 4096);
+        let dy = dy.clamp(-4096, 4096);
         // Split large motions into multiple packets (max 127 per packet).
         let mut rem_x = dx;
         let mut rem_y = dy;
@@ -416,13 +416,6 @@ impl I8042 {
             }
             if y8 & 0x80 != 0 {
                 b0 |= 0x20;
-            }
-            // X/Y overflow bits for clamped out-of-range values.
-            if rem_x > 127 || rem_x < -127 {
-                b0 |= 0x40;
-            }
-            if rem_y > 127 || rem_y < -127 {
-                b0 |= 0x80;
             }
             if first {
                 if buttons & 0x01 != 0 {
@@ -469,6 +462,12 @@ impl I8042 {
         if self.trace {
             eprintln!("[i8042] sent mouse packet {:02x?} irq_allowed={}", p, self.mouse_irq_allowed);
         }
+    }
+
+    /// True once the guest has enabled mouse streaming and IRQ12 delivery,
+    /// so injected mouse packets will reach Android's input stack.
+    pub fn mouse_ready(&self) -> bool {
+        self.mouse_streaming && self.mouse_irq_allowed
     }
 
     /// Take the pending IRQ pulse, if any.

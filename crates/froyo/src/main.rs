@@ -208,9 +208,19 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
     let mut last_blit = start;
     let mut last_fb_check = start;
     let mut last_status = start;
+    // Android-x86 starts its mouse pointer at the centre of the 1024x768
+    // framebuffer. Track that position so we can move it with relative PS/2
+    // packets to match the host pointer (and keep it aligned on resize).
+    let mut guest_x = (FB_WIDTH / 2) as i32;
+    let mut guest_y = (FB_HEIGHT / 2) as i32;
+    let mut guest_buttons = 0u8;
     // A-t-on déjà détecté de l'activité sur le framebuffer (pixels non-nuls) ?
     // Une fois détecté, plus besoin de rescanner à chaque rapport.
     let mut fb_active = false;
+    // Input injection waits until Android itself has painted its UI, otherwise
+    // early mouse packets are consumed by the kernel before EventHub opens
+    // event0 and the guest pointer loses its initial alignment.
+    let mut ui_ready = false;
     loop {
         match machine.step() {
             Ok(froyo_vmm::Step::Running | froyo_vmm::Step::Halted) => {}
@@ -231,13 +241,23 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
         if now.duration_since(last_blit) >= std::time::Duration::from_millis(33) {
             last_blit = now;
             x11.blit(machine.fb());
-            if let Some(ev) = x11.poll_mouse() {
-                // X11: dy positive = down; push_mouse expects positive = up.
-                machine.push_mouse(ev.dx, -ev.dy, ev.buttons, ev._wheel);
-            }
+            let mouse = x11.poll_mouse();
             for key in x11.take_keys() {
                 if let Some(bytes) = keysym_to_ps2(key.keysym, key.pressed) {
                     machine.push_key(&bytes);
+                }
+            }
+            if ui_ready && machine.mouse_ready() {
+                if let Some(ev) = mouse {
+                    let dx = ev.x - guest_x;
+                    let dy = ev.y - guest_y;
+                    if dx != 0 || dy != 0 || ev.buttons != guest_buttons {
+                        // X11: y positive = down; push_mouse expects positive = up.
+                        machine.push_mouse(dx, -dy, ev.buttons, ev._wheel);
+                        guest_x = ev.x;
+                        guest_y = ev.y;
+                        guest_buttons = ev.buttons;
+                    }
                 }
             }
             if x11.closed() {
@@ -246,14 +266,21 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
             }
         }
 
-        if !fb_active && now.duration_since(last_fb_check) >= std::time::Duration::from_millis(500) {
+        if !ui_ready && now.duration_since(last_fb_check) >= std::time::Duration::from_millis(500) {
             last_fb_check = now;
             let fb = machine.fb();
+            let threshold: u64 = if !fb_active {
+                16
+            } else {
+                50_000
+            };
             let mut non_zero: u64 = 0;
             for chunk in fb.chunks(4) {
-                if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) != 0 {
+                // Ignore the alpha byte: SurfaceFlinger can clear the buffer
+                // with opaque black long before the UI is actually drawn.
+                if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x00ff_ffff != 0 {
                     non_zero += 1;
-                    if non_zero >= 16 {
+                    if non_zero >= threshold {
                         break;
                     }
                 }
@@ -261,13 +288,22 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
             let first4: Vec<u32> = fb.chunks(4).take(4).map(|c| {
                 u32::from_le_bytes([c[0], c[1], c[2], c[3]])
             }).collect();
-            if non_zero > 0 {
+            if !fb_active && non_zero >= 16 {
                 fb_active = true;
                 eprintln!(
                     "[fb] ACTIVITY detected after {steps} exits ({:.1}s) — guest drawing to LFB",
                     start.elapsed().as_secs_f64()
                 );
-            } else if now.duration_since(last_status) >= std::time::Duration::from_secs(5) {
+            } else if fb_active && non_zero >= 50_000 {
+                ui_ready = true;
+                guest_x = (FB_WIDTH / 2) as i32;
+                guest_y = (FB_HEIGHT / 2) as i32;
+                guest_buttons = 0;
+                eprintln!(
+                    "[ui] Android UI ready after {steps} exits ({:.1}s) — mouse/keyboard input enabled",
+                    start.elapsed().as_secs_f64()
+                );
+            } else if non_zero == 0 && now.duration_since(last_status) >= std::time::Duration::from_secs(5) {
                 last_status = now;
                 eprintln!(
                     "[fb] still blank after {:.1}s exits={steps} io={} hlt={} first4={first4:?}",

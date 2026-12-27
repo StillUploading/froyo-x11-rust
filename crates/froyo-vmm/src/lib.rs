@@ -322,6 +322,11 @@ impl Machine {
         }
     }
 
+    /// True once the guest PS/2 mouse is streaming and IRQ12 is enabled.
+    pub fn mouse_ready(&self) -> bool {
+        self.i8042.mouse_ready()
+    }
+
     /// Queue a relative mouse motion + button state to the guest.
     ///
     /// `buttons`: bit 0 = left, bit 1 = middle, bit 2 = right (X11 convention).
