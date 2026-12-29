@@ -176,7 +176,8 @@ fn install_render_ticker() {
         // No SA_RESTART: KVM_RUN must return EINTR on each tick.
         sa.sa_flags = 0;
         libc::sigaction(libc::SIGALRM, &sa, std::ptr::null_mut());
-        let interval = libc::timeval { tv_sec: 0, tv_usec: 33_000 };
+        // Input polling ticks at ~125 Hz; rendering stays capped at ~30 fps.
+        let interval = libc::timeval { tv_sec: 0, tv_usec: 8_000 };
         let timer = libc::itimerval { it_interval: interval, it_value: interval };
         libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut());
     }
@@ -208,6 +209,7 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
     let mut steps = 0u64;
     let start = std::time::Instant::now();
     let mut last_blit = start;
+    let mut last_input = start;
     let mut last_fb_check = start;
     let mut last_status = start;
     // Android-x86 starts its mouse pointer at the centre of the 1024x768
@@ -237,12 +239,12 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
         }
         steps += 1;
 
-        // X11 output is expensive (3 MiB copy + XPutImage): throttle to ~30 fps
-        // instead of once per KVM exit.
         let now = std::time::Instant::now();
-        if now.duration_since(last_blit) >= std::time::Duration::from_millis(33) {
-            last_blit = now;
-            x11.blit(machine.fb());
+
+        // Input polling is decoupled from rendering: ~125 Hz events so the
+        // guest pointer/keys feel responsive even when rendering is 30 fps.
+        if now.duration_since(last_input) >= std::time::Duration::from_millis(8) {
+            last_input = now;
             let mouse = x11.poll_mouse();
             for key in x11.take_keys() {
                 if let Some(bytes) = keysym_to_ps2(key.keysym, key.pressed) {
@@ -266,6 +268,13 @@ fn run_window(iso: &str, cmdline: &str) -> i32 {
                 println!("[boot] window closed by user after {steps} exits");
                 return 0;
             }
+        }
+
+        // X11 output is expensive (3 MiB copy + XPutImage): throttle to ~30 fps
+        // instead of once per KVM exit; unchanged frames are skipped by X11.
+        if now.duration_since(last_blit) >= std::time::Duration::from_millis(33) {
+            last_blit = now;
+            x11.blit(machine.fb());
         }
 
         if !ui_ready && now.duration_since(last_fb_check) >= std::time::Duration::from_millis(500) {

@@ -212,6 +212,11 @@ pub struct X11 {
     /// Scratch pixel buffer (scaled to `out_width × out_height`) copied into
     /// the XImage on each blit.
     pixels: Vec<u32>,
+    /// Precomputed nearest-neighbour X mapping (dest x -> source x).
+    xmap: Vec<usize>,
+    /// Last guest framebuffer content, to skip unchanged frames.
+    last_fb: Vec<u32>,
+    has_last_fb: bool,
     closed: bool,
     keys: Vec<KeyEvent>,
 }
@@ -306,6 +311,7 @@ impl X11 {
             }
 
             let gc = XCreateGC(display, window, 0, std::ptr::null_mut());
+            let xmap: Vec<usize> = (0..width as usize).collect();
 
             Ok(Self {
                 display,
@@ -317,6 +323,9 @@ impl X11 {
                 out_width: width as c_int,
                 out_height: height as c_int,
                 pixels,
+                xmap,
+                last_fb: vec![0u32; (width * height) as usize],
+                has_last_fb: false,
                 closed: false,
                 keys: Vec::new(),
             })
@@ -326,27 +335,35 @@ impl X11 {
     /// Copy the guest framebuffer (`BGRA8888`, `width × height`) into the
     /// window and push it to the X server.
     pub fn blit(&mut self, fb: &[u8]) {
-        unsafe {
-            let sw = self.width as usize;
-            let sh = self.height as usize;
-            let ow = self.out_width as usize;
-            let oh = self.out_height as usize;
-            assert!(sw * sh * 4 <= fb.len(), "framebuffer too small for mode");
-            let src = std::slice::from_raw_parts(fb.as_ptr() as *const u32, sw * sh);
-            if sw == ow && sh == oh {
-                self.pixels.copy_from_slice(src);
-            } else {
-                // Nearest-neighbour scale to the window size so a maximized
-                // window fills its client area with the guest framebuffer.
-                for y in 0..oh {
-                    let sy = y * sh / oh;
-                    let srow = &src[sy * sw..(sy + 1) * sw];
-                    let drow = &mut self.pixels[y * ow..(y + 1) * ow];
-                    for x in 0..ow {
-                        drow[x] = srow[x * sw / ow];
-                    }
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let ow = self.out_width as usize;
+        let oh = self.out_height as usize;
+        assert!(sw * sh * 4 <= fb.len(), "framebuffer too small for mode");
+        let src = unsafe { std::slice::from_raw_parts(fb.as_ptr() as *const u32, sw * sh) };
+
+        // Skip the entire scaling + X11 transfer when the guest is idle.
+        if self.has_last_fb && self.last_fb.as_slice() == src {
+            return;
+        }
+        self.last_fb.copy_from_slice(src);
+        self.has_last_fb = true;
+
+        if sw == ow && sh == oh {
+            self.pixels.copy_from_slice(src);
+        } else {
+            // Nearest-neighbour scale with precomputed X map: only one
+            // division per output row instead of one per pixel.
+            for y in 0..oh {
+                let sy = y * sh / oh;
+                let srow = &src[sy * sw..(sy + 1) * sw];
+                let drow = &mut self.pixels[y * ow..(y + 1) * ow];
+                for x in 0..ow {
+                    drow[x] = srow[self.xmap[x]];
                 }
             }
+        }
+        unsafe {
             XPutImage(
                 self.display,
                 self.window,
@@ -370,6 +387,11 @@ impl X11 {
         self.out_width = width;
         self.out_height = height;
         self.pixels = vec![0u32; (width as usize) * (height as usize)];
+        let sw = self.width as usize;
+        self.xmap = (0..width as usize)
+            .map(|x| x * sw / width as usize)
+            .collect();
+        self.has_last_fb = false; // force a redraw into the new XImage
         unsafe {
             if !self.image.is_null() {
                 XFree(self.image);
